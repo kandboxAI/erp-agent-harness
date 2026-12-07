@@ -10,6 +10,7 @@ import { runProfile } from '@deepseek-ai/dsh/profile-boot'
 import type {} from '@deepseek-ai/dsh-client-connection'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import type {} from '@deepseek-ai/dsh-deepseek-account'
+import type {} from '@deepseek-ai/dsh-workspace'
 import { resolveDshHome } from '@deepseek-ai/dsh-home-paths'
 import * as desktopOffice from './office.ts'
 import { localDragResource } from './file-drag.ts'
@@ -146,6 +147,12 @@ async function main(): Promise<void> {
   process.once('disconnect', () => { void stop() })
   const { ctx } = await application
   const primaryRuntime = process.argv[4] ?? join(runtimeDir, '..', 'runtime', 'primary-runtime')
+  const defaultWorkspace = process.env.DSH_DESKTOP_DEFAULT_WORKSPACE
+  if (erpGateway !== undefined && defaultWorkspace !== undefined) {
+    const registry = ctx.get('workspaceRegistry')
+    if (registry === undefined) throw new Error('desktop ERP: the default workspace requires the workspace registry')
+    await registry.initializeDefault(async () => defaultWorkspace, process.env.DSH_DESKTOP_PREVIOUS_DEFAULT_WORKSPACE)
+  }
   if (erpGateway !== undefined) await ctx.plugin(erpGateway.plugin(), undefined)
   if (erpTools !== undefined) {
     await installErpDesktopTools(ctx, erpTools, [], 15_000)

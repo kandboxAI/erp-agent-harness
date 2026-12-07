@@ -107,6 +107,8 @@ ERP 套件构建可通过 `DSH_ERP_BRANDING` 提供公开 JSON 对象，包含 `
 
 ERP 客户端通过 `--build-version` 使用独立版本，不修改 DSH 包清单。已安装客户端分别显示客户端及内置 DSH 版本，套件安装包名称包含 `artifact_prefix` 和两个版本。详见 [ERP 集成](../../integrations/erp/README.zh.md)及[公开源码准备](../../docs/cookbook/preparing-open-source.zh.md)。
 
+使用不同 `app_id` 的已打包 ERP 客户端可以同时运行。Electron 将单实例锁、设置和浏览器存储放在当前用户 `appData` 下的 `ai-native-erp/app-<小写应用ID>/electron`。同级的 `dsh` 目录作为 Host 的 `DSH_HOME`，存放工作区列表、会话和桌面配置。默认工作区文件保存在 `Documents/ai-native-erp/app-<小写应用ID>/default-workspace`。升级时保持 ID 稳定，使用随包 CLI 管理套件配置时也应指定该 `DSH_HOME`。旧共享数据的处理见 [ERP 桌面数据升级指南](../../docs/upgrade-guide/v0.2.2-rc.1/erp-desktop-data/guide.zh.md)。
+
 Electron 运行时准备使用已安装且版本匹配的 `electron` 包中的 `checksums.json` 校验压缩包。`.desktop-build/downloads` 中的有效缓存可直接复用，无需联网获取校验清单；缓存缺失或校验失败时仍须下载。下载继续使用现有 Electron 镜像配置。
 
 快捷键覆盖保存在 `app.getPath('userData')/keybindings.json`，与 `DSH_HOME` 分离。主进程校验并串行保存修改后才发布已接受键位。读取失败保留上次接受的键位并阻止编辑，包括全部恢复；不可读和未来版本的文件保持不变。开发时可通过 `DSH_DESKTOP_USER_DATA_DIR` 隔离这些偏好，启动器会输出解析后的路径。格式和冲突语义见[快捷键服务](../../packages/client/shortcuts/README.zh.md)。

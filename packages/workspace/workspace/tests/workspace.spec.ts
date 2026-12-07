@@ -1,6 +1,6 @@
 import type { z } from 'zod'
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
-import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, join, relative } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -1422,8 +1422,48 @@ describe('first-use Workspace preparation', () => {
     await mkdir(directory, { recursive: true })
     await writeFile(join(directory, 'keep.txt'), 'keep')
     expect((await h.registry.initializeDefault(h.resolveDirectory))?.path).toBe(directory)
-    const { readFile } = await import('node:fs/promises')
     expect(await readFile(join(directory, 'keep.txt'), 'utf8')).toBe('keep')
+  })
+
+  it('registers a new default directory and retains the previous files and Session membership across restart', async () => {
+    const h = await firstUse()
+    const previous = join(h.directoryRoot, 'deepseek-harness', 'default-workspace')
+    const isolated = join(h.directoryRoot, 'ai-native-erp', 'app-org.example.edu', 'default-workspace')
+    const legacy = (await h.registry.initializeDefault(async () => previous))!
+    const oldSession = header('previous-session', legacy.path)
+    await writeFile(join(previous, 'keep.txt'), 'keep')
+    h.setSessions([oldSession])
+    await legacy.attachSession(oldSession.id)
+
+    const initialize = vi.fn(async () => isolated)
+    const current = (await h.registry.initializeDefault(initialize, previous))!
+    expect(current.path).toBe(await realpath(isolated))
+    expect(current.title).toBe('default-workspace')
+    expect(current.sessionIds).toEqual([])
+    expect(legacy.title).toBe('deepseek-harness')
+    expect(legacy.sessionIds).toEqual([oldSession.id])
+    expect(await readFile(join(previous, 'keep.txt'), 'utf8')).toBe('keep')
+
+    await h.ctx.fiber.dispose()
+    const restarted = await firstUse({ pool: h.pool, sessions: [oldSession] })
+    expect((await restarted.registry.initializeDefault(initialize, previous))?.id).toBe(current.id)
+    expect(restarted.registry.get(legacy.id)?.sessionIds).toEqual([oldSession.id])
+    expect(initialize).toHaveBeenCalledOnce()
+    await restarted.registry.delete(current.id)
+    await expect(restarted.registry.initializeDefault(initialize, previous)).resolves.toBeUndefined()
+  })
+
+  it('adopts a directory already registered by the user and retains both customized titles', async () => {
+    const h = await firstUse()
+    const legacy = (await h.registry.initializeDefault(h.resolveDirectory))!
+    await legacy.setTitle('Old work')
+    const directory = join(h.directoryRoot, 'isolated', 'default-workspace')
+    await mkdir(directory, { recursive: true })
+    const existing = await h.registry.create(directory, 'My workspace')
+
+    expect(await h.registry.initializeDefault(async () => directory, legacy.path)).toBe(existing)
+    expect(storedState(h.pool).defaultWorkspaceId).toBe(existing.id)
+    expect(h.registry.list().map(item => item.title)).toEqual(['My workspace', 'Old work'])
   })
 
   it('leaves initialization retryable when directory resolution fails', async () => {

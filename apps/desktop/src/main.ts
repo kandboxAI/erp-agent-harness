@@ -8,7 +8,8 @@ import { DesktopUpdateSettings } from './update-settings.ts'
 import { isDesktopUpdateChannel } from './settings-file.ts'
 import type { ProductEventMap, ProductEvent } from '@deepseek-ai/dsh-client-product-analytics/types'
 import { WINDOWS_TITLEBAR_HEIGHT } from './windows-layout.ts'
-import { access, readFile, writeFile } from 'node:fs/promises'
+import { readFileSync } from 'node:fs'
+import { access, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
@@ -29,7 +30,7 @@ import {
   type IpcMainInvokeEvent,
   type MenuItemConstructorOptions,
 } from 'electron'
-import { resolveDesktopPaths } from './paths.ts'
+import { configurePackagedErpPaths, resolveDesktopPaths } from './paths.ts'
 import { DesktopProjectManager } from './project-manager.ts'
 import { DesktopHostFatalError, DesktopHostProcess, DesktopHostUncleanExitError } from './host-process.ts'
 import type { ErpToolRequest } from './host-process.ts'
@@ -86,7 +87,7 @@ let shuttingDown = false
  * development restart command. The installer handoff has its own before-quit branch.
  */
 let skipQuitConfirmation = false
-let windowsLanguage: string | undefined = readDesktopLocaleCache(app.getPath('userData'))
+let windowsLanguage: string | undefined
 let desktopProductName = 'DeepSeek Harness'
 /**
  * Whether the backend has reached ready: false until the first ready, back to
@@ -96,10 +97,6 @@ let desktopProductName = 'DeepSeek Harness'
 let backendReady = false
 /** Error-level console output of the primary window, attached to crash reports. */
 const rendererConsole = new RendererConsoleTail()
-
-// Platform-conventional logs directory (macOS ~/Library/Logs/<name>, otherwise under userData);
-// set before ready so the first fatal report already resolves under it.
-app.setAppLogsPath()
 
 function currentDesktopLocale(): ReturnType<typeof resolveDesktopLocale> {
   return resolveDesktopLocale(windowsLanguage ?? app.getLocale(), desktopProductName)
@@ -377,7 +374,7 @@ function createWindow(preload: string, show = false, primary = false, nativeTitl
   return window
 }
 
-async function main(): Promise<void> {
+async function main(manifest: object): Promise<void> {
   const desktopSettings = await readDesktopSettings(app.getPath('userData'))
   void pruneCrashReports(app.getPath('logs'))
   const journalDirectory = process.env.DSH_DESKTOP_UPDATE_JOURNAL_DIR
@@ -385,8 +382,6 @@ async function main(): Promise<void> {
   const resources = runtimeResources()
   const paths = resolveDesktopPaths()
   const development = !app.isPackaged
-  const manifest: unknown = JSON.parse(await readFile(join(app.getAppPath(), 'package.json'), 'utf8'))
-  if (typeof manifest !== 'object' || manifest === null) throw new Error('desktop policy: invalid application manifest')
   if ('dshDesktopProductName' in manifest) {
     if (typeof manifest.dshDesktopProductName !== 'string' || !manifest.dshDesktopProductName.trim()) throw new Error('desktop branding: invalid product name')
     desktopProductName = manifest.dshDesktopProductName
@@ -1939,17 +1934,36 @@ async function main(): Promise<void> {
   publishUpdate(updateState)
 }
 
-const ownsDesktopInstance = claimDesktopSingleInstance(app, () => { focusPrimaryWindow() })
-
-if (ownsDesktopInstance) void app.whenReady().then(main).catch(async (error: unknown) => {
-  const message = error instanceof Error ? error.message : String(error)
-  console.error(error)
-  const diagnosticFile = process.env.DSH_DESKTOP_DIAGNOSTIC_FILE
-  if (diagnosticFile !== undefined) {
-    await writeFile(diagnosticFile, `${error instanceof Error ? error.stack ?? message : message}\n`).catch(() => undefined)
+async function startDesktop(): Promise<void> {
+  let ownsDesktopInstance = false
+  try {
+    const manifest: unknown = JSON.parse(readFileSync(join(app.getAppPath(), 'package.json'), 'utf8'))
+    if (typeof manifest !== 'object' || manifest === null) throw new Error('desktop: invalid application manifest')
+    const logs = configurePackagedErpPaths(app, manifest, process.env)
+    ownsDesktopInstance = claimDesktopSingleInstance(app, () => { focusPrimaryWindow() })
+    if (!ownsDesktopInstance) return
+    app.setAppLogsPath(logs)
+    windowsLanguage = readDesktopLocaleCache(app.getPath('userData'))
+    await app.whenReady()
+    await main(manifest)
+  } catch (error) {
+    const { message } = desktopErrorState(error)
+    console.error(error)
+    const diagnosticFile = process.env.DSH_DESKTOP_DIAGNOSTIC_FILE
+    if (diagnosticFile !== undefined) {
+      await writeFile(diagnosticFile, `${error instanceof Error ? error.stack ?? message : message}\n`).catch(() => undefined)
+    }
+    if (ownsDesktopInstance) {
+      reportFatal(error, 'main')
+      return
+    }
+    await app.whenReady()
+    dialog.showErrorBox(currentDesktopLocale().messages.startupFailed, message)
+    app.exit(1)
   }
-  reportFatal(error, 'main')
-}).catch(async (error: unknown) => {
+}
+
+void startDesktop().catch(async (error: unknown) => {
   console.error(error)
   shuttingDown = true
   await stopOperationReports()
