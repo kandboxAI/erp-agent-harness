@@ -6,20 +6,63 @@
  */
 import type { Context } from '@deepseek-ai/cordis'
 import type { SubagentAddress } from '@deepseek-ai/dsh-subagent/client'
-import type { SessionId } from '@deepseek-ai/dsh-session/types'
+import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session/types'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 import type { RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
 import type { AgentContext } from '../scope.ts'
 import type { SessionSearchResultItem } from '../sessions/manager.ts'
 import type { SessionBinding, SessionListState } from '../sessions/service.ts'
+import type { SessionEventLikeEntry } from './events.ts'
 import type { SessionFace } from './session.ts'
 import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
 import type { SessionReferenceSource } from '../index.ts'
+import type { PromptContentPart, SessionRequestId } from '../../types.ts'
 
 export type { AgentContext } from '../scope.ts'
 
 /** Known Session identity or durable direct-parent subagent address; an address owns no lifetime. */
 export type SessionTarget = SessionId | SubagentAddress
+
+/** Sequence stride reserved per external Session turn so local multi-step overlays keep stable seqs. */
+export const EXTERNAL_TURN_SEQ_STRIDE = 10_000
+
+/** Published history and text admission supplied by a feature plugin. */
+export interface ExternalSessionMessage {
+  readonly id: string
+  readonly index: number
+  readonly time: number
+  readonly role: 'user' | 'assistant'
+  readonly text: string
+  /** Optional local execution events replacing this message's synthetic turn on the executing machine. */
+  readonly localEvents?: readonly SessionEvent[]
+}
+
+/** Live local execution snapshot overlaid at the tail of an external Session. */
+export interface ExternalSessionLiveSnapshot {
+  readonly running: boolean
+  readonly tailEntries: readonly SessionEventLikeEntry[]
+  readonly modelSelection?: unknown
+}
+
+export interface ExternalSessionSource {
+  readonly title: string
+  readonly zipExportRoute?: string
+  readonly markdownExportRoute?: string
+  read(range: { before?: number; after?: number }, signal: AbortSignal): Promise<RemoteResult<{
+    messages: readonly ExternalSessionMessage[]
+    hasMore: boolean
+    tailIndex?: number
+    /** Previously published message indexes superseded by upgraded local turn overlays in `messages`. */
+    removedIndexes?: readonly number[]
+  }>>
+  send(content: PromptContentPart[], requestId: SessionRequestId, signal?: AbortSignal): Promise<RemoteResult<{ accepted: true }>>
+  cancel?(): Promise<RemoteResult<{ accepted: true }>>
+  subscribeLive?(listener: (snapshot: ExternalSessionLiveSnapshot) => void): () => void
+  /** Return the backing local execution Session id when attached on this machine. */
+  executionSessionId?(): SessionId | undefined
+  /** Ensure a backing local execution Session exists and is attached (e.g. before model selection). */
+  ensureExecutionSession?(signal?: AbortSignal): Promise<SessionId>
+}
 
 /** One independent use of an exact Client generation, without Host Agent ownership. */
 export interface SessionReference extends Disposable {
@@ -47,6 +90,27 @@ export interface SessionRetainInfo {
 
 /** The sessions-service face injected as `ctx.sessions`. */
 export interface ISessions {
+  /** Register a browser-only Session resolved through a feature's own authorization. */
+  registerExternal(id: SessionId, source: ExternalSessionSource): () => void
+  /** Update the projected display title of a registered external Session. */
+  updateExternalTitle?(id: SessionId, title: string): void
+  isExternal(id: SessionId): boolean
+  /** Sequence stride reserved per external Session turn. */
+  readonly externalTurnSeqStride?: number
+  externalZipExportRoute?(id: SessionId): string | undefined
+  externalMarkdownExportRoute?(id: SessionId): string | undefined
+  /** Return the backing local execution Session id attached to an external Session, if any. */
+  externalExecutionSessionId?(id: SessionId): SessionId | undefined
+  /** Whether an external Session supports local model selection through its backing executor. */
+  canSelectExternalModel?(id: SessionId): boolean
+  /** Ensure a backing local execution Session exists for an external Session. */
+  ensureExternalExecutionSession?(id: SessionId, signal?: AbortSignal): Promise<SessionId | undefined>
+  /** Reverse lookup from a backing local execution Session id to its owning external Session id. */
+  externalOwnerOf?(localId: SessionId): SessionId | undefined
+  /** Translate a synthetic seq inside an external Session back to its real local Session and seq. */
+  resolveExternalEventCoordinates?(id: SessionId, seq: number): { readonly sessionId: SessionId; readonly seq: number } | undefined
+  /** Drop the published window and reauthorize an open external Session. */
+  reloadExternal(id: SessionId): Promise<void>
   /** Host catalog and local reference-source counts; navigation belongs to view owners. */
   readonly list: ObservableSnapshot<SessionListState>
   /**

@@ -90,6 +90,11 @@ function createProductApi(): DshDesktopProductApi {
 if (location.protocol === `${SCHEME}:` && location.hostname === 'app') {
   if (process.isMainFrame) contextBridge.exposeInMainWorld('erpDesktop', {
     showErp: () => ipcRenderer.invoke('erp-desktop:show-erp') as Promise<void>,
+    onErpPreviewInvalidated: (listener: () => void) => {
+      const handle = (): void => { listener() }
+      ipcRenderer.on('erp-desktop:erp-preview-invalidated', handle)
+      return () => { ipcRenderer.off('erp-desktop:erp-preview-invalidated', handle) }
+    },
     takeAssistantCommands: () => ipcRenderer.invoke('erp-desktop:assistant-commands') as Promise<Array<{ kind: 'prompt'; prompt: string } | { kind: 'recent' }>>,
     onAssistantCommand: (listener: (command: { kind: 'prompt'; prompt: string } | { kind: 'recent' }) => void) => {
       const handle = (_event: Electron.IpcRendererEvent, command: { kind: 'prompt'; prompt: string } | { kind: 'recent' }): void => { listener(command) }

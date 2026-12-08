@@ -10,7 +10,7 @@ import type { ExcelBodyProps, LoadedExcelBodyProps } from '../src/client/excel/L
 const mocked = vi.hoisted(() => ({ parse: vi.fn(), workbook: vi.fn((_props: unknown) => null) }))
 vi.mock('../src/client/excel/parse.ts', () => ({ parseExcel: mocked.parse }))
 vi.mock('@fortune-sheet/react', () => ({ Workbook: mocked.workbook }))
-import { ExcelBody } from '../src/client/excel/excel.tsx'
+import { ExcelBody, ExcelPreview } from '../src/client/excel/excel.tsx'
 import { LazyExcelBody } from '../src/client/excel/LazyExcelBody.tsx'
 import { LoadingIndicator } from '../src/client/LoadingIndicator.tsx'
 
@@ -55,6 +55,17 @@ it('shows loading then a workbook with editing and recalculation disabled', asyn
   const signal = mocked.parse.mock.calls[0]![3] as AbortSignal
   view.unmount()
   expect(signal.aborted).toBe(true)
+})
+
+it('renders a standalone workbook through the same scrollable read-only grid', async () => {
+  mocked.parse.mockResolvedValue(value)
+  const data = new Uint8Array([9])
+  render(<ExcelPreview data={data} format="xlsx" limits={Config({}).excel} t={makeTranslate(en)}
+    loading={<LoadingIndicator label={en.loading} />} />)
+
+  await waitFor(() => { expect(mocked.workbook).toHaveBeenCalledOnce() })
+  expect(mocked.parse).toHaveBeenCalledWith(data, 'xlsx', Config({}).excel, expect.any(AbortSignal))
+  expect(mocked.workbook.mock.calls[0]![0]).toMatchObject({ data: value.sheets, allowEdit: false, showSheetTabs: true })
 })
 
 it('opens the formula warning by touch and closes it on an outside press', async () => {

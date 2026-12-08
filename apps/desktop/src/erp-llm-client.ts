@@ -197,6 +197,79 @@ export class ErpLlmCredentialManager {
    * @param body - fixed review payload containing only the authorized current question and answer.
    * @returns the permission rejection or the model gateway response, without submitting feedback.
    */
+  async requestMaterialLibrary(path: string, body: string | null): Promise<{ status: number; body: string }> {
+    const accessToken = this.erpAccessToken
+    const generation = this.generation
+    if (!accessToken) throw new Error('请先登录 ERP')
+    const materialLibraryPath = new RegExp(
+      '^/api/knowledge/material-library/(mine|folder|save|match-personal|replace-personal|download|delete|delete-shared|preview-file|write-markdown|bases|shared|contribute|match-documents|revise|read|'
+      + 'shared-excel-link|shared-image-link|shared-document-link|'
+      + 'create-shared-markdown|edit-shared-markdown|save-shared-markdown|collaboration-(?:sessions|events|create|send|sync|title|author|participants|join|export|run))$', 'u',
+    )
+    if (!materialLibraryPath.test(path) || body === null || body.length > 28_000_000) throw new Error('桌面资料请求无效')
+    const scopedCollaboration = path.endsWith('/collaboration-sync') || path.endsWith('/collaboration-author')
+    if (scopedCollaboration && body !== null) {
+      // 在交给 ERP 之前确认待同步内容属于当前登录身份，服务端会再次校验。
+      const claims = JSON.parse(Buffer.from(accessToken.split('.')[1] ?? '', 'base64url').toString('utf8'))
+      const sync = JSON.parse(body)
+      if (typeof claims.sub !== 'string' || sync.owner_auth_user_id !== claims.sub || sync.tenant_id !== claims.tenant_id) {
+        throw new Error('共享会话与当前 ERP 登录账号不匹配')
+      }
+    }
+    const response = await this.fetcher(new URL(path, this.apiOrigin).href, {
+      method: 'POST', body, redirect: 'error',
+      headers: { authorization: `Bearer ${accessToken}`, 'content-type': 'application/json', accept: 'application/json' },
+      ...(path.endsWith('/download') || scopedCollaboration ? { signal: AbortSignal.timeout(15_000) } : {}),
+    })
+    let raw = await response.text()
+    if (generation !== this.generation) throw new Error('ERP 登录用户已切换，请重试')
+    if (response.status === 401) {
+      this.expireSession()
+      throw new Error('ERP 登录已失效，请重新登录')
+    }
+    const contentResponse = path.endsWith('/preview-file') || path.endsWith('/edit-shared-markdown')
+    const limit = path.endsWith('/collaboration-export') ? 25_000_000
+      : path.endsWith('/collaboration-events') ? 3_000_000 : contentResponse ? 1_250_000 : 250_000
+    if (raw.length > limit) {
+      throw new Error('桌面资料响应过长')
+    }
+    if (response.ok && (path.endsWith('/collaboration-events') || path.endsWith('/collaboration-participants'))) {
+      const reply = JSON.parse(raw)
+      if (Array.isArray(reply.data)) {
+        for (const event of reply.data) {
+          if (typeof event.avatar_url !== 'string') continue
+          const url = URL.canParse(event.avatar_url, this.apiOrigin) ? new URL(event.avatar_url, this.apiOrigin) : undefined
+          event.avatar_url = url && (url.protocol === 'https:' || url.protocol === 'http:') ? url.href : null
+        }
+        raw = JSON.stringify(reply)
+      }
+    }
+    if (response.ok && path.endsWith('/shared')) {
+      const reply = JSON.parse(raw)
+      const items = reply.data?.documents?.items
+      if (Array.isArray(items)) {
+        for (const item of items) {
+          if (typeof item.updated_by_avatar_url !== 'string') continue
+          const url = URL.canParse(item.updated_by_avatar_url, this.apiOrigin)
+            ? new URL(item.updated_by_avatar_url, this.apiOrigin) : undefined
+          item.updated_by_avatar_url = url && (url.protocol === 'https:' || url.protocol === 'http:') ? url.href : null
+        }
+        raw = JSON.stringify(reply)
+      }
+    }
+    if (response.ok && (path.endsWith('/download') || path.endsWith('/shared-image-link'))) {
+      const reply = JSON.parse(raw)
+      if (typeof reply.data?.url === 'string') {
+        const url = new URL(reply.data.url, this.apiOrigin)
+        if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error('资料下载地址无效')
+        reply.data.url = url.href
+        raw = JSON.stringify(reply)
+      }
+    }
+    return { status: response.status, body: raw }
+  }
+
+  /** Execute an authenticated ERP API request in main, where the ERP JWT stays. */
   async reviewFeedback(body: string | null): Promise<{ status: number; body: string }> {
     if (body === null || body.length > 256_000) throw new Error('完成情况复核请求无效')
     const input: unknown = JSON.parse(body)

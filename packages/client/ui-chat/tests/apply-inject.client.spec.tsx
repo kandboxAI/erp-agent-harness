@@ -549,6 +549,35 @@ describe('Chat inject API', () => {
     expect(injected.loadImage.peek?.(ATTACHMENT)).toBe(loaded)
     await b.runtime.dispose()
   })
+
+  it('addresses external Session files through the backing local execution Session', async () => {
+    const b = await bench()
+    const EXTERNAL = 'erp-shared-chat-1' as SessionId
+    const LOCAL = 'local-exec-1' as SessionId
+    await b.runtime.sessions.add({
+      id: LOCAL,
+      summary: { title: 'Local', displayTitle: 'Local', cwd: '/collab/workspace' },
+      session: sessionFakeFor(),
+    })
+    await b.runtime.sessions.add({
+      id: EXTERNAL,
+      summary: { title: 'Shared', displayTitle: 'Shared' },
+      session: sessionFakeFor(),
+    })
+    Object.assign(b.runtime.ctx.sessions, {
+      externalExecutionSessionId: (id: SessionId) => id === EXTERNAL ? LOCAL : undefined,
+    })
+    using localRef = b.runtime.sessions.retain(LOCAL)
+    using externalRef = b.runtime.sessions.retain(EXTERNAL)
+    const { injected } = b.chatViewApi(externalRef)
+    await injected.openFile('青岛介绍.docx')
+    expect(b.sidebarRight.openResource).toHaveBeenCalledWith(
+      'dsh-resource://file/session/local-exec-1/%E9%9D%92%E5%B2%9B%E4%BB%8B%E7%BB%8D.docx',
+    )
+    expect(injected.resolveFilePath('青岛介绍.docx')).toBe('/collab/workspace/青岛介绍.docx')
+    void localRef
+    await b.runtime.dispose()
+  })
 })
 
 const fileDrag = { prepare: vi.fn(async () => ({ start: () => true, release: () => {} })), reportFailure: vi.fn() }

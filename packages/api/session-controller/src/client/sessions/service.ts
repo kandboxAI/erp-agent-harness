@@ -12,8 +12,10 @@ import {
 import type { RemoteFailure, RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
 import type { SessionEventSource } from '../contract/events.ts'
 import type { SessionFace } from '../contract/session.ts'
-import type {
-  AgentContext, ISessions, SessionReference, SessionRetainInfo, SessionRetainOptions, SessionTarget,
+import {
+  EXTERNAL_TURN_SEQ_STRIDE,
+  type AgentContext, type ExternalSessionSource, type ISessions, type SessionReference,
+  type SessionRetainInfo, type SessionRetainOptions, type SessionTarget,
 } from '../contract/sessions.ts'
 import type { SessionReferenceSource } from '../index.ts'
 import { createScope, scopeIdentityOf, scopeOf as scopeTagOf } from '../scope.ts'
@@ -296,6 +298,85 @@ export class ClientSessions implements ISessions {
       await managerDisposal
     }, 'session-controller.client.sessions')
     rootCtx.reflect.provide('sessions', this, undefined)
+  }
+
+  private readonly externalTitles = new Map<SessionId, string>()
+
+  registerExternal(id: SessionId, source: ExternalSessionSource): () => void {
+    if (this.manager.externalSources.has(id) || this.list.getSnapshot().byId[id] !== undefined) {
+      throw new Error(`Duplicate external Session: ${id}`)
+    }
+    this.manager.externalSources.set(id, source)
+    this.projectList()
+    return () => {
+      if (this.manager.externalSources.get(id) !== source) return
+      this.manager.externalSources.delete(id)
+      this.externalTitles.delete(id)
+      this.scopes.get(id)?.session.handleRemoved()
+      this.projectList()
+    }
+  }
+
+  updateExternalTitle(id: SessionId, title: string): void {
+    const normalized = title.trim()
+    if (!normalized || !this.manager.externalSources.has(id)) return
+    const current = this.externalTitles.get(id) ?? this.manager.externalSources.get(id)?.title
+    if (current === normalized) return
+    this.externalTitles.set(id, normalized)
+    this.projectList()
+  }
+
+  readonly externalTurnSeqStride = EXTERNAL_TURN_SEQ_STRIDE
+
+  isExternal(id: SessionId): boolean {
+    return this.manager.externalSources.has(id)
+  }
+
+  externalZipExportRoute(id: SessionId): string | undefined {
+    return this.manager.externalSources.get(id)?.zipExportRoute
+  }
+
+  externalMarkdownExportRoute(id: SessionId): string | undefined {
+    return this.manager.externalSources.get(id)?.markdownExportRoute
+  }
+
+  externalExecutionSessionId(id: SessionId): SessionId | undefined {
+    return this.manager.externalSources.get(id)?.executionSessionId?.()
+  }
+
+  canSelectExternalModel(id: SessionId): boolean {
+    const source = this.manager.externalSources.get(id)
+    return source !== undefined && (source.ensureExecutionSession !== undefined || source.executionSessionId !== undefined)
+  }
+
+  async ensureExternalExecutionSession(id: SessionId, signal?: AbortSignal): Promise<SessionId | undefined> {
+    const source = this.manager.externalSources.get(id)
+    if (source === undefined) return undefined
+    const existing = source.executionSessionId?.()
+    if (existing !== undefined) return existing
+    return source.ensureExecutionSession?.(signal)
+  }
+
+  externalOwnerOf(localId: SessionId): SessionId | undefined {
+    for (const [externalId, source] of this.manager.externalSources) {
+      if (source.executionSessionId?.() === localId) return externalId
+    }
+    return undefined
+  }
+
+  resolveExternalEventCoordinates(
+    id: SessionId,
+    seq: number,
+  ): { readonly sessionId: SessionId; readonly seq: number } | undefined {
+    const localId = this.externalExecutionSessionId(id)
+    if (localId === undefined) return undefined
+    const localSeq = this.scopes.get(id)?.session.resolveExternalLocalSeq(seq)
+    if (localSeq === undefined) return undefined
+    return { sessionId: localId, seq: localSeq }
+  }
+
+  async reloadExternal(id: SessionId): Promise<void> {
+    if (this.isExternal(id)) await this.scopes.get(id)?.session.resync()
   }
 
   retain(target: SessionTarget, options: SessionRetainOptions): SessionReference {
@@ -705,6 +786,21 @@ export class ClientSessions implements ISessions {
         origin: 'subagent',
         ...(projectionValues === undefined ? {} : { projectionValues }),
         ...(title === undefined ? {} : { title, displayTitle: title }),
+      }
+    }
+    for (const [id, external] of this.manager.externalSources) {
+      const localId = external.executionSessionId?.()
+      const localSummary = localId === undefined ? undefined : byId[localId]
+      const title = this.externalTitles.get(id) ?? external.title
+      byId[id] = {
+        id,
+        title,
+        displayTitle: title,
+        running: localSummary?.running ?? false,
+        blank: false,
+        updatedAt: 0,
+        retainedBy: this.retentionSnapshot(id).retainedBy,
+        ...(localSummary?.cwd === undefined ? {} : { cwd: localSummary.cwd }),
       }
     }
     this.list.set({ ids, byId, phase, projectionsBySession })

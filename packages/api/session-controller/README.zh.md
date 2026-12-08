@@ -116,6 +116,8 @@ Blockquote 作为普通 prompt 文本传递，不携带 quote 元数据。本地
 
 空的 `prompt.content` 数组仅在普通 Session 空闲、最新失败符合继续条件且使用 queue 模式时请求新轮次。待消费的用户输入阻止准入，非唤醒的注入上下文保留。`conversationContinuation` 提供共用的六码手动策略，独立于提供方重试配置。输入遵循普通 inbox 和 Loop 准入，记录带 `source.kind: 'retry'` 的空 `user/message`；输入身份与调用方元数据用于去重和恢复。仅含空白的文本块仍无效。
 
+外部会话来源在用完整本地轮次替换已显示的文本消息时，可随消息页发布 `removedIndexes`。客户端移除这些索引，并用带本地事件的消息替换已有索引，读取游标不回退，其他历史保留。此能力只影响外部会话的客户端视图，不改变持久化会话事件。
+
 <a id="model-experience"></a>
 ## 模型体验
 

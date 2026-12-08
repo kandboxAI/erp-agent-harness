@@ -6,6 +6,7 @@ import type {} from '@deepseek-ai/dsh-office-to-pdf/remote'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type {} from '@deepseek-ai/dsh-api-workspace-files/remote'
 import { failureLine } from '../failure-line.ts'
+import { resolveWorkspaceSessionId } from '../rpc.ts'
 import { documentTabInfoFactory } from '../document/contract.ts'
 import { en, ja, es, fr, de, ru, pt, zh, type OfficePreviewKey } from './locales.ts'
 import { OfficePreviewCache, type ReadOfficeBytes, type ReadOfficeDocument } from './cache.ts'
@@ -70,7 +71,8 @@ export function apply(ctx: Context, config: Config['office']): void {
   ctx.inject(['remote', 'remote.officeToPdf', 'remote.workspaceFiles'], (scope) => {
     const convert: ReadOfficeBytes = async (file, signal, priority) => {
       signal.throwIfAborted()
-      const result = await scope.remote.officeToPdf.render(file.sessionId, file.path, priority, signal)
+      const sessionId = resolveWorkspaceSessionId(scope, file.sessionId)
+      const result = await scope.remote.officeToPdf.render(sessionId, file.path, priority, signal)
       signal.throwIfAborted()
       if (!result.ok && result.error.code === 'document-render/failed') {
         throw new Error(t(conversionErrorKey(result.error.details.reason)), { cause: result.error })
@@ -79,12 +81,13 @@ export function apply(ctx: Context, config: Config['office']): void {
     }
     const createCache = () => new OfficePreviewCache(
       async (file, signal) => {
+        const sessionId = resolveWorkspaceSessionId(scope, file.sessionId)
         const authorized = await scope.remote.workspaceFiles.readBytes(
-          file.sessionId, file.path, { range: { offset: 0, length: 1 } }, signal,
+          sessionId, file.path, { range: { offset: 0, length: 1 } }, signal,
         )
         signal.throwIfAborted()
         if (!authorized.ok) return authorized
-        const metadata = await scope.remote.workspaceFiles.stat(file.sessionId, file.path, signal)
+        const metadata = await scope.remote.workspaceFiles.stat(sessionId, file.path, signal)
         if (metadata.ok && (authorized.value.absolutePath !== metadata.value.absolutePath
           || authorized.value.version !== metadata.value.version)) {
           throw new Error(t('changed'))

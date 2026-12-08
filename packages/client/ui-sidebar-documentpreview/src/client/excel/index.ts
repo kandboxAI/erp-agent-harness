@@ -2,7 +2,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '../index.ts'
 import type { Config } from '../../config.ts'
-import { LazyExcelBody } from './LazyExcelBody.tsx'
+import { LazyExcelBody, LazyExcelPreview } from './LazyExcelBody.tsx'
 import { en, ja, es, fr, de, ru, pt, zh } from './locales.ts'
 
 /**
@@ -21,4 +21,7 @@ export function apply(ctx: Context, limits: Config['excel']): void {
   ctx.effect(() => ctx.slots.inject('sidebar.right.tab.document', () => ctx.slots.register({
     name: 'sidebar.right.tab.document', key: id, locale: 'sidebarExcel', inject: () => ({ limits }),
   }, LazyExcelBody)))
+  ctx.effect(() => ctx.slots.registerFactory({
+    name: 'document.preview.excel', scope: 'root', locale: 'sidebarExcel', inject: () => ({ limits }),
+  }, LazyExcelPreview), 'sidebarExcel: standalone preview')
 }

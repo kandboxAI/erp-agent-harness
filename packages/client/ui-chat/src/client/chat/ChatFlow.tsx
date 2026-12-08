@@ -2,6 +2,7 @@
 import { memo, type ReactElement } from 'react'
 import type { PendingSubmission } from '@deepseek-ai/dsh-api-session-controller/client'
 import { assertNever } from '@deepseek-ai/dsh-util-values'
+import type { TurnProcessChatData } from '../contract/chat-nodes.ts'
 import type { ChatFlowSlotProps } from '../contract/slots.ts'
 import { ChatNodeSeat } from './ChatNodeSeat.tsx'
 import { ChatGroupSeat } from './ChatGroupSeat.tsx'
@@ -24,7 +25,7 @@ function isTranscriptEcho(item: PendingInput): boolean {
 
 /** Render the flow without adding a DOM parent or changing keyed row positions. */
 export const ChatFlow = memo(function ChatFlow({
-  entries, pendingInputs, lastInputTurn, deferCollapse,
+  entries, pendingInputs, lastInputTurn, deferCollapse, publishedHistory,
   useSession, useChat, useChatNode, useChatNodeBottom, useChatNodeProcess, useChatGroup, usePresentation, useConnectionState,
   useStore, actions, renderSlot, renderFactorySlot, t, useGroupAction, useGroupHeaderAction,
   cwd, openFile, inspectCall, forkAt, loadImage,
@@ -43,7 +44,7 @@ export const ChatFlow = memo(function ChatFlow({
     const location = node?.location
     return (location?.kind === 'turn' || location?.kind === 'step') && location.turn.status === 'open'
   })
-  const holding = !running && latestTurnOpen
+  const holding = !publishedHistory && !running && latestTurnOpen
   const seatProps = {
     nodeStore, useChatNode, useChatNodeBottom, useChatNodeProcess, usePresentation,
     useStore, actions, renderSlot, t, useGroupAction, deferCollapse,
@@ -51,9 +52,19 @@ export const ChatFlow = memo(function ChatFlow({
   }
   const rows = entries.map((entry) => {
     switch (entry.kind) {
-      case 'node':
+      case 'node': {
+        const current = nodeStore.get(entry.key)
+        if (publishedHistory && current?.kind === 'turn-process') {
+          const data = current.data as TurnProcessChatData
+          if (data.toolCallCount === 0 && data.subagentCount === 0
+            && data.messageCount === 0 && !data.inlineReasoning
+            && (current.location.kind !== 'turn' || current.location.turn.status !== 'open')) {
+            return null
+          }
+        }
         return <ChatNodeSeat {...seatProps} key={chatRenderKey(entry)} nodeKey={entry.key}
           {...entry.groupPart === undefined ? {} : { groupPart: entry.groupPart }} />
+      }
       case 'group':
         return <ChatGroupSeat {...seatProps} key={chatRenderKey(entry)} groupKey={entry.key}
           useChatGroup={useChatGroup} useGroupHeaderAction={useGroupHeaderAction} />

@@ -1131,7 +1131,7 @@ Source: [`packages/integration/tool-erp/src/index.ts`](../packages/integration/t
 
 ### `erp_knowledge_read_document`
 
-Read a page of an authorized internal document using document_id returned by erp_knowledge_search. Access is checked again on every read. Cite document_name and chunk_index, and respect truncated markers. Use returned citation_url values unchanged for numbered Markdown source links beside supported claims; never invent source links. Use page and total_chunks to request more context when needed. If access has been revoked or the source changed, do not answer from an older excerpt as if it were current.
+Read a page of an authorized shared or personal knowledge document using document_id returned by erp_knowledge_search or explicitly referenced by the user via @[name](knowledge-doc:shared:<id>) or @[name](knowledge-doc:personal:<id>). Pass scope="personal" for personal references and scope="shared" (default) for shared documents. Access is checked again on every read. Cite document_name and chunk_index, and respect truncated markers. Use returned citation_url values unchanged for numbered Markdown source links beside supported claims; never invent source links. Use page and total_chunks to request more context when needed. If access has been revoked or the source changed, do not answer from an older excerpt as if it were current.
 
 ```json
 {
@@ -1139,7 +1139,15 @@ Read a page of an authorized internal document using document_id returned by erp
   "properties": {
     "document_id": {
       "type": "string",
-      "description": "document_id returned by erp_knowledge_search."
+      "description": "Shared document_id or personal file_id from knowledge search or an explicit user reference."
+    },
+    "scope": {
+      "type": "string",
+      "description": "Document scope: \"shared\" (default) or \"personal\".",
+      "enum": [
+        "shared",
+        "personal"
+      ]
     },
     "page": {
       "type": "integer",
@@ -1160,7 +1168,7 @@ Source: [`packages/integration/tool-erp/src/index.ts`](../packages/integration/t
 
 ### `erp_knowledge_search`
 
-Search internal company knowledge, policies and manuals allowed for the current ERP user. Use this tool for questions requiring internal documents. Results include document_id, document_name, chunk_index, content, source_hash_snapshot and rerank diagnostics. Cite the document name and chunk index when answering. For each supported claim append a numbered Markdown link using the returned citation_url unchanged, for example `[1](citation_url)`. Reuse its number for the same source; never invent a citation URL. Include the document name in the link title. Read longer context with erp_knowledge_read_document. If the authorized scope is empty or evidence is insufficient, say so; do not invent a policy. To add a new document, use erp_knowledge_list_bases and erp_knowledge_create_document; finding a published document first is unnecessary.
+Search internal company knowledge, policies, manuals, and explicitly referenced personal library documents allowed for the current ERP user. Use this tool for questions requiring internal documents. By default only authorized shared knowledge bases are searched; personal library files are searched only when explicitly referenced via @[name](knowledge-base:personal) or @[name](knowledge-doc:personal:<id>). Results include scope, document_id, document_name, chunk_index, content, source_hash_snapshot and rerank diagnostics. Cite the document name and chunk index when answering. For each supported claim append a numbered Markdown link using the returned citation_url unchanged, for example `[1](citation_url)`. Reuse its number for the same source; never invent a citation URL. Include the document name in the link title. Read longer context with erp_knowledge_read_document. If the authorized scope is empty or evidence is insufficient, say so; do not invent a policy. To add a new document, use erp_knowledge_list_bases and erp_knowledge_create_document; finding a published document first is unnecessary.
 
 ```json
 {
@@ -1176,14 +1184,25 @@ Search internal company knowledge, policies and manuals allowed for the current 
     },
     "document_ids": {
       "type": "array",
-      "description": "Optional document_id values returned by knowledge search to narrow its scope.",
+      "description": "Optional shared document_id values to narrow retrieval.",
       "items": {
         "type": "string"
       }
     },
     "knowledge_base_ids": {
       "type": "array",
-      "description": "Optional ERP knowledge base IDs to restrict retrieval. Knowledge-base references in the current user message restrict searches to their IDs. This filter intersects document_ids and current read permissions; an empty list searches nothing.",
+      "description": "Optional shared ERP knowledge base IDs to restrict retrieval. References in the current user message override model-supplied scopes.",
+      "items": {
+        "type": "string"
+      }
+    },
+    "include_personal": {
+      "type": "boolean",
+      "description": "Search the current user’s personal knowledge library; defaults to false unless explicitly referenced."
+    },
+    "personal_file_ids": {
+      "type": "array",
+      "description": "Optional personal knowledge library file_id values to narrow retrieval.",
       "items": {
         "type": "string"
       }
@@ -1356,7 +1375,7 @@ Source: [`packages/integration/tool-erp/src/index.ts`](../packages/integration/t
 
 ### `erp_position_memory_update`
 
-Automatically consolidate verified reusable methods, workflows and agreements into the current position’s shared 岗位工作.md. No per-write user confirmation or human review is required for this dedicated tool. Read first, deduplicate and preserve other members’ content. For a missing document supply content; for an existing document supply source_hash_snapshot and exact before/after replacements only. Never store personal preferences, temporary task progress, private/person/student/financial details, credentials or unverified inferences. When document_id=null and can_update=true, initialize from verified formal duties or shared agreements retrieved in this turn; completed practical work or a new experience is not a prerequisite. Include a concise duty summary, source document names and document_id values, and an experience section marked pending when empty. Preserve formal sources as authoritative rather than copying whole policies. For an existing document with no new content, or without reliable sources, skip silently; do not issue a no-write report. ERP rechecks membership and versions and queues publication. Creation, submission, normal queueing/indexing, successful publication and no-op maintenance are silent: do not append a memory-maintenance report to the business answer. After successful submission let the background publisher finish; do not poll merely to report progress or ask the user to wait or follow up. Only report a real failure requiring user action, briefly describing the impact and next step. If the user asks for status, distinguish queued from published truthfully. On conflict reread; on uncertain writes do not blindly retry. Other ERP tools still require confirmation.
+Automatically consolidate verified reusable methods, workflows and agreements into the current position’s shared 岗位工作.md. No per-write user confirmation or human review is required for this dedicated tool. Read first, deduplicate and preserve other members’ content. For a missing document supply content; for an existing document supply source_hash_snapshot and exact before/after replacements only. Never store personal preferences, temporary task progress, private, personal, or financial details, credentials or unverified inferences. When document_id=null and can_update=true, initialize from verified formal duties or shared agreements retrieved in this turn; completed practical work or a new experience is not a prerequisite. Include a concise duty summary, source document names and document_id values, and an experience section marked pending when empty. Preserve formal sources as authoritative rather than copying whole policies. For an existing document with no new content, or without reliable sources, skip silently; do not issue a no-write report. ERP rechecks membership and versions and queues publication. Creation, submission, normal queueing/indexing, successful publication and no-op maintenance are silent: do not append a memory-maintenance report to the business answer. After successful submission let the background publisher finish; do not poll merely to report progress or ask the user to wait or follow up. Only report a real failure requiring user action, briefly describing the impact and next step. If the user asks for status, distinguish queued from published truthfully. On conflict reread; on uncertain writes do not blindly retry. Other ERP tools still require confirmation.
 
 ```json
 {

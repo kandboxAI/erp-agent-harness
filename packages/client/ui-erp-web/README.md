@@ -17,6 +17,7 @@ This local Client plugin registers the ERP management application as a full-heig
 - [Personal instructions](#personal-instructions)
 - [Quick assistant](#quick-assistant)
 - [Model Experience](#model-experience)
+- [Knowledge library](#knowledge-library)
 - [Known Limitations and Deferred Work](#known-limitations-and-deferred-work)
 
 ## Use this package
@@ -29,7 +30,7 @@ The same token-bound bridge reports router-derived page context (`path`, `fullPa
 
 ## Personal instructions
 
-ERP Desktop mounts this package with `settingsOnly: true` from `apps/desktop-host/erp-llm.patch.yml`. This mode contributes personal settings without adding the legacy iframe panel, quick assistant, or iframe navigation tool. Explicit iframe compositions retain those features.
+ERP Desktop mounts this package with `settingsOnly: true` from `apps/desktop-host/erp-llm.patch.yml`. This mode contributes personal settings and the Host-advertised knowledge library without adding the legacy iframe panel, quick assistant, or iframe navigation tool. Explicit iframe compositions retain those features.
 
 ERP Desktop adds **Personal instructions** to Harness settings. The page reads the current ERP account's identity, active role template names and effective prompt, and edits only personal response preferences (up to 2,000 characters). Saved preferences share ERP storage and apply to the next conversation turn. Role templates remain administrator-managed; preferences cannot change identity or permissions. The page appears only when Desktop Host publishes its fixed personal-settings endpoint. Sign in to ERP before loading it; failed reads or saves show an error, and failed saves retain the draft. Reload reads the latest saved ERP value.
 
@@ -76,6 +77,12 @@ Only quick prompts with page context add these tokens. The size varies with the 
 #### KV Cache effect
 
 The context appends to the new user message. Earlier messages keep their recorded text.
+
+## Knowledge library
+
+ERP Desktop mounts the library and shared collaboration section when the Host advertises the library bridge. Personal files, shared documents and delivery uploads use authenticated fixed-target routes. Shared conversations use external Session views backed by authorized ERP history; local execution keeps its own tools and attachments. Account changes invalidate retained shared views and document previews. The backend knowledge plugin must be enabled and migrated separately.
+
+Material Library **Add to chat** inserts deduplicated references without replacing drafts or sending a prompt. Shared documents route to a conversation in the same library; personal documents and local files use the recent ordinary conversation. Personal references are rejected in shared conversations. Same-name personal uploads require a confirmed replacement against the current content hash; shared replacements retain version history and use ERP review. Delivery status remains pending when saving is unconfirmed.
 
 ## Known Limitations and Deferred Work
 

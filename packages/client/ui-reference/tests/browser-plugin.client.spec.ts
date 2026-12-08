@@ -10,6 +10,7 @@ import { SlotRegistry } from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type { PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots'
 import { UiConversation } from '@deepseek-ai/dsh-client-ui-conversation/src/client/conversation/assembly.ts'
 import { FileReference, FolderReference, type FileReferenceInjected } from '../src/client/FileReference.tsx'
+import { KnowledgeDocReference, KnowledgeReference } from '../src/client/KnowledgeReference.tsx'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { RemoteError, TestSessions } from '@deepseek-ai/dsh-client-test-runtime'
 import type { SessionFixture } from '@deepseek-ai/dsh-client-test-runtime'
@@ -174,12 +175,14 @@ describe('apply', () => {
     const ownFiber = ctx.plugin({ inject: [...inject], apply })
     await ownFiber.await()
     expect(registered).toMatchObject({ trigger: '@', name: 'reference', showGroupTitle: false })
-    expect(ctx.uiConversation.userText.entries().map(rule => rule.id)).toEqual(['file', 'folder'])
+    expect(ctx.uiConversation.userText.entries().map(rule => rule.id)).toEqual(['file', 'folder', 'knowledge', 'knowledgeDoc'])
     expect(ctx.slots.entries('conversation.user.text.node')).toMatchObject([
+      { options: { key: 'knowledge' }, component: KnowledgeReference },
+      { options: { key: 'knowledgeDoc' }, component: KnowledgeDocReference },
       { options: { key: 'file' }, component: FileReference },
       { options: { key: 'folder' }, component: FolderReference },
     ])
-    expect(ctx.slots.entries('conversation.user.text.node')[0]?.inject).toBeTypeOf('function')
+    expect(ctx.slots.entries('conversation.user.text.node').find(entry => entry.options.key === 'file')?.inject).toBeTypeOf('function')
     await ownFiber.dispose()
     expect(registered).toBeUndefined()
     expect(ctx.uiConversation.userText.entries()).toHaveLength(0)
@@ -706,6 +709,37 @@ describe('reference preview', () => {
     expect(source.openReference?.(session, { ref: '@docs/', appearance: 'folder' })).toBe(false)
     expect(source.openReference?.(session, { ref: '@[Research](dsh-session:abc)', appearance: 'session' })).toBe(false)
     expect(openResource).toHaveBeenCalledTimes(2)
+    await fiber.dispose()
+  })
+
+  it('resolves external shared sessions to their backing execution session for @ references', async () => {
+    const files = vi.fn(async () => ({
+      ok: true as const,
+      value: [{ path: 'docs/plan.docx', kind: 'file' as const }],
+    }))
+    const sessionLookup = vi.fn(async () => ({ ok: true as const, value: [] }))
+    const { ctx, sessions, source, fiber } = await bench(files, sessionLookup)
+    const externalId = sid('erp-shared-1')
+    let attached: SessionId | undefined
+    const ensureExternalExecutionSession = vi.fn(async (id: SessionId) => {
+      if (id !== externalId) return undefined
+      attached = sid('target')
+      return attached
+    })
+    Object.assign(sessions, {
+      isExternal: (id: SessionId) => id === externalId,
+      externalExecutionSessionId: (id: SessionId) => (id === externalId ? attached : undefined),
+      ensureExternalExecutionSession,
+    })
+
+    const rows = await source.candidates({ sessionId: externalId }, request('plan'))
+    expect(files).toHaveBeenCalledWith(sid('target'), 'plan', expect.any(AbortSignal))
+    expect(sessionLookup).toHaveBeenCalledWith(sid('target'), 'plan', expect.any(AbortSignal))
+    expect(rows.map(row => row.name)).toEqual(['plan.docx'])
+
+    const openResource = vi.spyOn(ctx.sidebarRight, 'openResource')
+    expect(source.openReference?.({ sessionId: externalId }, { ref: '@docs/plan.docx', appearance: 'file' })).toBe(true)
+    expect(openResource).toHaveBeenCalledWith('dsh-resource://file/session/target/docs/plan.docx')
     await fiber.dispose()
   })
 })

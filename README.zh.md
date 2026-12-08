@@ -61,3 +61,7 @@ DeepSeek Harness 处于开发者预览阶段，可能引入破坏兼容性的变
 [MIT](LICENSE)
 
 依赖及其许可证见[第三方声明](THIRD_PARTY_NOTICES.md)。
+
+## 企业知识库
+
+桌面知识库支持个人资料、获准共享库、用户确认保存生成文件、文档预览与共享协作会话。须先启用配套 ERP 的 `knowledge` 插件，准备数据库和 WeKnora 连接，再登录 ERP。各项操作使用当前账号重新鉴权，切换账号时撤销旧的协作与预览访问。详见 [ERP 知识库配置](https://github.com/kandboxAI/ai-native-erp/blob/main/plugins/knowledge/docs/README.md)。

@@ -6,7 +6,9 @@
  * session and a workspace path while a tab carries a `dsh-resource://file/`
  * session address, so this module also owns that translation.
  */
+import type { Context } from '@deepseek-ai/cordis'
 import type { RemoteResult } from '@deepseek-ai/dsh-api-remotes/client'
+import type {} from '@deepseek-ai/dsh-client-ui-session/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { WorkspaceFileBytes, WorkspaceFileRange, WorkspaceFileText } from '@deepseek-ai/dsh-api-workspace-files/types'
 import { parseFileAddress } from '@deepseek-ai/dsh-util-workspace-path'
@@ -72,13 +74,27 @@ export function hostFileOf(address: string): SessionFile {
 }
 
 /**
+ * Resolve an external Session id to its backing local execution Session when present.
+ * @param ctx - Client context carrying an optional `sessions` service.
+ * @param sessionId - Session id decoded from a file resource address.
+ * @returns Backing local Session id, or `sessionId` unchanged.
+ */
+export function resolveWorkspaceSessionId(ctx: Context, sessionId: SessionId): SessionId {
+  return ctx.get('sessions')?.externalExecutionSessionId?.(sessionId) ?? sessionId
+}
+
+/**
  * Bind the paged read to one Remote face. The page length is the Host's
  * configured cap, so no `limit` travels.
  * @param remote - the Client Remote carrying the `workspaceFiles` namespace.
+ * @param resolveSessionId - maps an external Session id to its backing local Session.
  * @returns the read the face performs.
  */
-export function createReadPage(remote: WorkspaceFilesReadRemote): ReadWorkspaceFilePage {
-  return (sessionId, path, offset, signal) => remote.workspaceFiles.read(sessionId, path, { offset }, signal)
+export function createReadPage(
+  remote: WorkspaceFilesReadRemote,
+  resolveSessionId: (sessionId: SessionId) => SessionId = sessionId => sessionId,
+): ReadWorkspaceFilePage {
+  return (sessionId, path, offset, signal) => remote.workspaceFiles.read(resolveSessionId(sessionId), path, { offset }, signal)
 }
 
 /** Document bytes borrowed read-only by renderers; copy before transferring to a Worker. */

@@ -196,6 +196,8 @@ The selector must be a pure function of the owner currency. Its non-null return 
 
 Session title context gestures use the shared [context menu](../ui-context-menu/README.md) with the clicked breadcrumb’s Session. The reusable image gallery receives `getTriggerProps` from its Factory’s injected `useContextMenu` hook.
 
+`SessionInput.insertReferences` appends structured reference chips without replacing draft text. It skips references already present, focuses the composer after acceptance, and rejects insertion when the input is frozen or disposed. Callers route the selected references to the intended Session before invoking it; insertion does not submit a prompt.
+
 <a id="model-experience"></a>
 ## Model Experience
 

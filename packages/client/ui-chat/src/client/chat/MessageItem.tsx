@@ -351,6 +351,7 @@ export const UserMessageNodeView = memo(function UserMessageNodeView({
         <MessageIconActions
           text={text}
           time={data.time}
+          seq={node.anchorSeq}
           clock="start"
           className={css.actions}
           t={t}

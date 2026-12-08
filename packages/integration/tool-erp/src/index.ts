@@ -9,6 +9,18 @@ import { defineTool, type ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { registerKnowledgeFiles } from './knowledge-files.ts'
 import { withKnowledgeCitations } from './knowledge-citations.ts'
 
+declare module '@deepseek-ai/cordis' {
+  interface Events {
+    /**
+     * Check whether a session belongs to a multi-user shared collaboration chat.
+     * @param sessionId - Session or parent session identifier.
+     * @param next - Next waterfall handler.
+     * @mode waterfall
+     */
+    'erp-collaboration/is-shared-session'(sessionId: string, next: () => Promise<boolean>): Promise<boolean>
+  }
+}
+
 export const name = 'tool-erp'
 export const inject = ['tools', 'connection', 'skills']
 
@@ -28,6 +40,8 @@ export interface Config {
   skillCatalogRefreshMs: number
   /** Enable associated Markdown file contributions when filesystem, questions and domain storage are mounted. */
   knowledgeFiles?: boolean
+  /** Desktop supplies a dedicated human-controlled knowledge upload panel. */
+  knowledgeDeliveryPrompt?: boolean
 }
 
 /** Filesystem roots owned by one ERP capability package. */
@@ -52,6 +66,7 @@ export const Config: z<Config> = z.object({
   })).default([]),
   skillCatalogRefreshMs: z.number().default(15_000),
   knowledgeFiles: z.boolean().default(false),
+  knowledgeDeliveryPrompt: z.boolean().default(true),
 })
 
 type JsonPrimitive = string | number | boolean | null
@@ -183,19 +198,64 @@ function apiFailure(status: number, reason: JsonValue | undefined): { error_code
   return { error_code: 'erp_request_failed', message: `ERP 请求失败（HTTP ${status}），未确认业务成功。` }
 }
 
-function selectedKnowledgeBases(exec: Pick<ToolRunContext, 'agent'>): string[] {
+interface SelectedKnowledgeScope {
+  readonly hasSelection: boolean
+  readonly knowledgeBaseIds: readonly string[]
+  readonly includePersonal: boolean
+  readonly sharedDocumentIds: readonly string[]
+  readonly personalFileIds: readonly string[]
+}
+
+const KNOWLEDGE_REF_PATTERN = new RegExp(
+  '(?:\\[knowledge-base:([0-9a-f-]{36})\\]|'
+  + '@\\[(?:\\\\[\\\\\\]]|[^\\]\\\\\\n])+\\]\\('
+  + '(knowledge-base:(?:personal|[0-9a-f-]{36})|knowledge-doc:(?:shared|personal):[0-9a-f-]{36})\\))',
+  'g',
+)
+
+function selectedKnowledgeScope(exec: Pick<ToolRunContext, 'agent'>): SelectedKnowledgeScope {
+  const empty: SelectedKnowledgeScope = {
+    hasSelection: false, knowledgeBaseIds: [], includePersonal: false, sharedDocumentIds: [], personalFileIds: [],
+  }
   const messages = exec.agent?.session.deriveMessages() ?? []
   const message = messages.findLast(row => row.role === 'user' && row.source.kind === 'user')
-  if (message === undefined) return []
+  if (message === undefined) return empty
   const text = message.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('\n')
-  const ids = [...text.matchAll(/(?:\[knowledge-base:([0-9a-f-]{36})\]|@\[(?:\\[\\\]]|[^\]\\\n])+\]\(knowledge-base:([0-9a-f-]{36})\))/g)]
-    .map(match => match[1] ?? match[2]).filter(id => id !== undefined)
-  return [...new Set(ids)]
+  const knowledgeBaseIds = new Set<string>()
+  const sharedDocumentIds = new Set<string>()
+  const personalFileIds = new Set<string>()
+  let includePersonal = false
+  for (const match of text.matchAll(KNOWLEDGE_REF_PATTERN)) {
+    const legacyId = match[1]
+    if (legacyId !== undefined) {
+      knowledgeBaseIds.add(legacyId)
+      continue
+    }
+    const target = match[2]
+    if (target === undefined) continue
+    if (target === 'knowledge-base:personal') {
+      includePersonal = true
+    } else if (target.startsWith('knowledge-base:')) {
+      knowledgeBaseIds.add(target.slice('knowledge-base:'.length))
+    } else if (target.startsWith('knowledge-doc:shared:')) {
+      sharedDocumentIds.add(target.slice('knowledge-doc:shared:'.length))
+    } else if (target.startsWith('knowledge-doc:personal:')) {
+      personalFileIds.add(target.slice('knowledge-doc:personal:'.length))
+    }
+  }
+  const hasSelection = knowledgeBaseIds.size > 0 || includePersonal || sharedDocumentIds.size > 0 || personalFileIds.size > 0
+  return {
+    hasSelection,
+    knowledgeBaseIds: [...knowledgeBaseIds],
+    includePersonal,
+    sharedDocumentIds: [...sharedDocumentIds],
+    personalFileIds: [...personalFileIds],
+  }
 }
 
 /** Electron-owned channel that supplies ERP authentication without model-visible credentials. */
 export interface DesktopErpBridge {
-  request(url: URL, init: RequestInit, signal: AbortSignal): Promise<Response>
+  request(url: URL, init: RequestInit, signal: AbortSignal, options?: { readonly humanUi?: boolean }): Promise<Response>
 }
 
 /**
@@ -231,6 +291,17 @@ function registerTools(ctx: Context, config: Config, desktopBridge?: DesktopErpB
 
   const credentials = new Map<string, BoundCredential>()
   const invalidateSkillCatalogs = new Set<() => void>()
+  const isSharedCollaborationSession = async (sessionId?: string, parentSessionId?: string): Promise<boolean> => {
+    for (const id of [sessionId, parentSessionId]) {
+      if (id === undefined || id === '') continue
+      if (id.startsWith('erp-shared-')) return true
+      if (typeof (ctx as { waterfall?: unknown }).waterfall === 'function'
+        && await ctx.waterfall('erp-collaboration/is-shared-session', id, () => Promise.resolve(false))) {
+        return true
+      }
+    }
+    return false
+  }
 
   if (desktopBridge === undefined) ctx.effect(() => ctx.connection.fetch.register({
     path: CREDENTIAL_PATH,
@@ -262,8 +333,13 @@ function registerTools(ctx: Context, config: Config, desktopBridge?: DesktopErpB
     },
   }), 'tool-erp: browser credential binding')
 
-  const fetchApi = async (url: URL, init: RequestInit, signal: AbortSignal): Promise<Response> => {
-    if (desktopBridge !== undefined) return desktopBridge.request(url, init, signal)
+  const fetchApi = async (
+    url: URL,
+    init: RequestInit,
+    signal: AbortSignal,
+    options?: { readonly humanUi?: boolean },
+  ): Promise<Response> => {
+    if (desktopBridge !== undefined) return desktopBridge.request(url, init, signal, options)
     const timeout = AbortSignal.timeout(config.timeoutMs)
     return fetch(url, { ...init, signal: AbortSignal.any([signal, timeout]) })
   }
@@ -287,6 +363,8 @@ function registerTools(ctx: Context, config: Config, desktopBridge?: DesktopErpB
         const url = new URL(request.url)
         const sessionId = url.searchParams.get('sessionId') ?? ''
         const query = url.searchParams.get('query') ?? ''
+        const includeDocs = url.searchParams.get('includeDocs') === '1'
+        const requestedPersonal = url.searchParams.get('includePersonal') !== '0'
         if (sessionId.length < 1 || sessionId.length > 256 || query.length > 256) return new Response(null, { status: 400 })
         let accessToken: string
         try {
@@ -294,13 +372,60 @@ function registerTools(ctx: Context, config: Config, desktopBridge?: DesktopErpB
         } catch (_error) {
           return new Response(null, { status: 401 })
         }
+        const sharedSession = await isSharedCollaborationSession(sessionId)
+        const includePersonal = requestedPersonal && !sharedSession
+        const headers = { 'content-type': 'application/json',
+          ...desktopBridge === undefined ? { authorization: `Bearer ${accessToken}` } : {} }
         try {
+          if (includeDocs) {
+            const response = await fetchApi(new URL('/api/harness/api', baseUrl), {
+              method: 'POST', redirect: 'error', headers,
+              body: JSON.stringify({
+                method: 'POST',
+                path: '/api/knowledge/readable-reference-options',
+                body: { query, include_personal: includePersonal, limit: 50 },
+              }),
+            }, request.signal, { humanUi: true })
+            if (response.status !== 404) {
+              const result = await readResponse(response, config.maxResponseChars)
+              if (!response.ok || result.truncated || !isRecord(result.data) || result.data.code !== 0
+                || !isRecord(result.data.data) || result.data.data.ok !== true
+                || !isRecord(result.data.data.data)
+                || !Array.isArray(result.data.data.data.bases)
+                || !Array.isArray(result.data.data.data.documents)) {
+                return new Response(null, { status: response.ok ? 502 : response.status })
+              }
+              const bases = result.data.data.data.bases.map((row) => {
+                if (!isRecord(row) || typeof row.knowledge_base_id !== 'string' || typeof row.knowledge_base_name !== 'string'
+                  || (row.scope !== 'shared' && row.scope !== 'personal')) {
+                  throw new Error('Invalid knowledge base option')
+                }
+                return {
+                  scope: row.scope,
+                  knowledge_base_id: row.knowledge_base_id,
+                  knowledge_base_name: row.knowledge_base_name,
+                }
+              })
+              const documents = result.data.data.data.documents.map((row) => {
+                if (!isRecord(row) || typeof row.document_id !== 'string' || typeof row.document_name !== 'string'
+                  || typeof row.knowledge_base_name !== 'string'
+                  || (row.scope !== 'shared' && row.scope !== 'personal')) {
+                  throw new Error('Invalid knowledge document option')
+                }
+                return {
+                  scope: row.scope,
+                  document_id: row.document_id,
+                  document_name: row.document_name,
+                  knowledge_base_name: row.knowledge_base_name,
+                }
+              })
+              return Response.json({ bases, documents }, { headers: { 'cache-control': 'no-store' } })
+            }
+          }
           const response = await fetchApi(new URL('/api/harness/api', baseUrl), {
-            method: 'POST', redirect: 'error',
-            headers: { 'content-type': 'application/json',
-              ...desktopBridge === undefined ? { authorization: `Bearer ${accessToken}` } : {} },
+            method: 'POST', redirect: 'error', headers,
             body: JSON.stringify({ method: 'POST', path: '/api/knowledge/readable-base-options', body: { query, limit: 50 } }),
-          }, request.signal)
+          }, request.signal, { humanUi: true })
           const result = await readResponse(response, config.maxResponseChars)
           if (!response.ok || result.truncated || !isRecord(result.data) || result.data.code !== 0
             || !isRecord(result.data.data) || result.data.data.ok !== true
@@ -311,9 +436,14 @@ function registerTools(ctx: Context, config: Config, desktopBridge?: DesktopErpB
             if (!isRecord(row) || typeof row.knowledge_base_id !== 'string' || typeof row.knowledge_base_name !== 'string') {
               throw new Error('Invalid knowledge base option')
             }
-            return { knowledge_base_id: row.knowledge_base_id, knowledge_base_name: row.knowledge_base_name }
+            return includeDocs
+              ? { scope: 'shared' as const, knowledge_base_id: row.knowledge_base_id, knowledge_base_name: row.knowledge_base_name }
+              : { knowledge_base_id: row.knowledge_base_id, knowledge_base_name: row.knowledge_base_name }
           })
-          return Response.json({ bases }, { headers: { 'cache-control': 'no-store' } })
+          return Response.json(
+            includeDocs ? { bases, documents: [] } : { bases },
+            { headers: { 'cache-control': 'no-store' } },
+          )
         } catch (error) {
           if (request.signal.aborted) throw error
           return new Response(null, { status: 502 })
@@ -328,12 +458,16 @@ function registerTools(ctx: Context, config: Config, desktopBridge?: DesktopErpB
         if (!isRecord(input) || typeof input.sessionId !== 'string' || input.sessionId.length < 1 || input.sessionId.length > 256
           || typeof input.document_id !== 'string' || !/^[0-9a-f-]{36}$/.test(input.document_id)
           || typeof input.source_hash_snapshot !== 'string' || !/^[0-9a-f]{64}$/.test(input.source_hash_snapshot)
+          || (input.scope !== undefined && input.scope !== 'shared' && input.scope !== 'personal')
           || (input.chunk_no !== undefined && (typeof input.chunk_no !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(input.chunk_no)))
           || (input.page !== undefined && (!Number.isInteger(input.page) || Number(input.page) < 1 || Number(input.page) > 10000))) {
           return new Response(null, { status: 400 })
         }
         let accessToken: string
         try { accessToken = token(input.sessionId) } catch (_error) { return new Response(null, { status: 401 }) }
+        if (input.scope === 'personal' && await isSharedCollaborationSession(input.sessionId)) {
+          return new Response(null, { status: 403, headers: { 'cache-control': 'no-store' } })
+        }
         try {
           // 每次打开都回到 ERP 复核当前权限和来源，不用聊天记录中的片段充当原文。
           const response = await fetchApi(new URL('/api/harness/api', baseUrl), {
@@ -342,6 +476,7 @@ function registerTools(ctx: Context, config: Config, desktopBridge?: DesktopErpB
               ...desktopBridge === undefined ? { authorization: `Bearer ${accessToken}` } : {} },
             body: JSON.stringify({ method: 'POST', path: '/api/knowledge/read', body: {
               document_id: input.document_id, source_hash_snapshot: input.source_hash_snapshot,
+              ...input.scope === 'personal' ? { scope: 'personal' } : {},
               ...input.chunk_no === undefined ? { page: input.page ?? 1, page_size: 10 } : { chunk_no: input.chunk_no },
             } }),
           }, request.signal)
@@ -496,10 +631,40 @@ function registerTools(ctx: Context, config: Config, desktopBridge?: DesktopErpB
       ...desktopBridge === undefined ? { authorization: `Bearer ${accessToken}` } : {},
     }
     let body = args.body === undefined ? undefined : normalizeRequestBody(args.body)
+    const sessionHeader = (exec.agent?.session as { header?: { parentSession?: string } } | undefined)?.header
+    const sharedSession = (url.pathname === '/api/knowledge/search' || url.pathname === '/api/knowledge/read')
+      ? await isSharedCollaborationSession(exec.agent?.session.id, sessionHeader?.parentSession)
+      : false
+    if (args.method === 'POST' && url.pathname === '/api/knowledge/read') {
+      if (sharedSession && isRecord(body) && body.scope === 'personal') {
+        throw new Error('共享会话不支持访问个人知识库，请先将文档投稿到共享知识库')
+      }
+    }
     if (args.method === 'POST' && url.pathname === '/api/knowledge/search') {
-      const selected = selectedKnowledgeBases(exec)
+      const selected = selectedKnowledgeScope(exec)
+      if (sharedSession && (
+        selected.includePersonal || selected.personalFileIds.length > 0
+        || (isRecord(body) && (body.include_personal === true || body.personal_file_ids !== undefined))
+      )) {
+        throw new Error('共享会话不支持访问个人知识库，请先将文档投稿到共享知识库')
+      }
       // 用户本条消息的选择优先于模型参数，通用 API 工具同样不能扩大检索范围。
-      if (selected.length > 0 && isRecord(body)) body = { ...body, knowledge_base_ids: selected }
+      if (selected.hasSelection && isRecord(body)) {
+        const nextBody: Record<string, JsonValue> = { ...body }
+        delete nextBody.knowledge_base_ids
+        delete nextBody.document_ids
+        delete nextBody.reference_union
+        delete nextBody.include_personal
+        delete nextBody.personal_file_ids
+        if (selected.knowledgeBaseIds.length > 0) nextBody.knowledge_base_ids = [...selected.knowledgeBaseIds]
+        if (selected.sharedDocumentIds.length > 0) nextBody.document_ids = [...selected.sharedDocumentIds]
+        if (selected.knowledgeBaseIds.length > 0 && selected.sharedDocumentIds.length > 0) {
+          nextBody.reference_union = true
+        }
+        if (selected.includePersonal) nextBody.include_personal = true
+        if (selected.personalFileIds.length > 0) nextBody.personal_file_ids = [...selected.personalFileIds]
+        body = nextBody
+      }
     }
     const requestBody = JSON.stringify({
       method: args.method,
@@ -583,7 +748,7 @@ function registerTools(ctx: Context, config: Config, desktopBridge?: DesktopErpB
   })))
   ctx.effect(() => ctx.tools.register(defineTool({
     name: 'erp_position_memory_update',
-    description: 'Automatically consolidate verified reusable methods, workflows and agreements into the current position’s shared 岗位工作.md. No per-write user confirmation or human review is required for this dedicated tool. Read first, deduplicate and preserve other members’ content. For a missing document supply content; for an existing document supply source_hash_snapshot and exact before/after replacements only. Never store personal preferences, temporary task progress, private/person/student/financial details, credentials or unverified inferences. When document_id=null and can_update=true, initialize from verified formal duties or shared agreements retrieved in this turn; completed practical work or a new experience is not a prerequisite. Include a concise duty summary, source document names and document_id values, and an experience section marked pending when empty. Preserve formal sources as authoritative rather than copying whole policies. For an existing document with no new content, or without reliable sources, skip silently; do not issue a no-write report. ERP rechecks membership and versions and queues publication. Creation, submission, normal queueing/indexing, successful publication and no-op maintenance are silent: do not append a memory-maintenance report to the business answer. After successful submission let the background publisher finish; do not poll merely to report progress or ask the user to wait or follow up. Only report a real failure requiring user action, briefly describing the impact and next step. If the user asks for status, distinguish queued from published truthfully. On conflict reread; on uncertain writes do not blindly retry. Other ERP tools still require confirmation.',
+    description: 'Automatically consolidate verified reusable methods, workflows and agreements into the current position’s shared 岗位工作.md. No per-write user confirmation or human review is required for this dedicated tool. Read first, deduplicate and preserve other members’ content. For a missing document supply content; for an existing document supply source_hash_snapshot and exact before/after replacements only. Never store personal preferences, temporary task progress, private, personal, or financial details, credentials or unverified inferences. When document_id=null and can_update=true, initialize from verified formal duties or shared agreements retrieved in this turn; completed practical work or a new experience is not a prerequisite. Include a concise duty summary, source document names and document_id values, and an experience section marked pending when empty. Preserve formal sources as authoritative rather than copying whole policies. For an existing document with no new content, or without reliable sources, skip silently; do not issue a no-write report. ERP rechecks membership and versions and queues publication. Creation, submission, normal queueing/indexing, successful publication and no-op maintenance are silent: do not append a memory-maintenance report to the business answer. After successful submission let the background publisher finish; do not poll merely to report progress or ask the user to wait or follow up. Only report a real failure requiring user action, briefly describing the impact and next step. If the user asks for status, distinguish queued from published truthfully. On conflict reread; on uncertain writes do not blindly retry. Other ERP tools still require confirmation.',
     parameters: {
       position_id: { type: 'string', required: true, description: 'Current position_id returned in ERP context.' },
       source_hash_snapshot: { type: 'string', description: 'Exact current token returned by erp_position_memory_read; omit for first creation.' },
@@ -604,7 +769,7 @@ function registerTools(ctx: Context, config: Config, desktopBridge?: DesktopErpB
     presentCall: args => ({ card: 'generic', title: '自动更新岗位共同记忆', kind: 'edit', rawInput: args }),
   })))
 
-  if (config.knowledgeFiles === true) registerKnowledgeFiles(ctx, executeApi)
+  if (config.knowledgeFiles === true) registerKnowledgeFiles(ctx, executeApi, config.knowledgeDeliveryPrompt)
 
   const apiTool = defineTool({
     name: 'erp_api',
@@ -666,12 +831,14 @@ function registerTools(ctx: Context, config: Config, desktopBridge?: DesktopErpB
 
   ctx.effect(() => ctx.tools.register(defineTool({
     name: 'erp_knowledge_search',
-    description: 'Search internal company knowledge, policies and manuals allowed for the current ERP user. Use this tool for questions requiring internal documents. Results include document_id, document_name, chunk_index, content, source_hash_snapshot and rerank diagnostics. Cite the document name and chunk index when answering. For each supported claim append a numbered Markdown link using the returned citation_url unchanged, for example `[1](citation_url)`. Reuse its number for the same source; never invent a citation URL. Include the document name in the link title. Read longer context with erp_knowledge_read_document. If the authorized scope is empty or evidence is insufficient, say so; do not invent a policy. To add a new document, use erp_knowledge_list_bases and erp_knowledge_create_document; finding a published document first is unnecessary.',
+    description: 'Search internal company knowledge, policies, manuals, and explicitly referenced personal library documents allowed for the current ERP user. Use this tool for questions requiring internal documents. By default only authorized shared knowledge bases are searched; personal library files are searched only when explicitly referenced via @[name](knowledge-base:personal) or @[name](knowledge-doc:personal:<id>). Results include scope, document_id, document_name, chunk_index, content, source_hash_snapshot and rerank diagnostics. Cite the document name and chunk index when answering. For each supported claim append a numbered Markdown link using the returned citation_url unchanged, for example `[1](citation_url)`. Reuse its number for the same source; never invent a citation URL. Include the document name in the link title. Read longer context with erp_knowledge_read_document. If the authorized scope is empty or evidence is insufficient, say so; do not invent a policy. To add a new document, use erp_knowledge_list_bases and erp_knowledge_create_document; finding a published document first is unnecessary.',
     parameters: {
       query: { type: 'string', required: true, description: 'Question or keywords to find in authorized internal documents.' },
       limit: { type: 'integer', description: 'Maximum search hits, 1 to 12; default 5.' },
-      document_ids: { type: 'array', items: { type: 'string' }, description: 'Optional document_id values returned by knowledge search to narrow its scope.' },
-      knowledge_base_ids: { type: 'array', items: { type: 'string' }, description: 'Optional ERP knowledge base IDs to restrict retrieval. Knowledge-base references in the current user message restrict searches to their IDs. This filter intersects document_ids and current read permissions; an empty list searches nothing.' },
+      document_ids: { type: 'array', items: { type: 'string' }, description: 'Optional shared document_id values to narrow retrieval.' },
+      knowledge_base_ids: { type: 'array', items: { type: 'string' }, description: 'Optional shared ERP knowledge base IDs to restrict retrieval. References in the current user message override model-supplied scopes.' },
+      include_personal: { type: 'boolean', description: 'Search the current user’s personal knowledge library; defaults to false unless explicitly referenced.' },
+      personal_file_ids: { type: 'array', items: { type: 'string' }, description: 'Optional personal knowledge library file_id values to narrow retrieval.' },
     },
     output: { schema: { type: 'json' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }] },
     timeoutMs: config.timeoutMs + 2_000,
@@ -680,6 +847,8 @@ function registerTools(ctx: Context, config: Config, desktopBridge?: DesktopErpB
         query: args.query, limit: args.limit ?? 5,
         ...args.document_ids === undefined ? {} : { document_ids: args.document_ids },
         ...args.knowledge_base_ids === undefined ? {} : { knowledge_base_ids: args.knowledge_base_ids },
+        ...args.include_personal === undefined ? {} : { include_personal: args.include_personal },
+        ...args.personal_file_ids === undefined ? {} : { personal_file_ids: args.personal_file_ids },
       } }, exec)
     },
     presentCall: args => ({ card: 'generic', title: '检索企业知识库', kind: 'read', rawInput: args }),
@@ -687,9 +856,10 @@ function registerTools(ctx: Context, config: Config, desktopBridge?: DesktopErpB
 
   ctx.effect(() => ctx.tools.register(defineTool({
     name: 'erp_knowledge_read_document',
-    description: 'Read a page of an authorized internal document using document_id returned by erp_knowledge_search. Access is checked again on every read. Cite document_name and chunk_index, and respect truncated markers. Use returned citation_url values unchanged for numbered Markdown source links beside supported claims; never invent source links. Use page and total_chunks to request more context when needed. If access has been revoked or the source changed, do not answer from an older excerpt as if it were current.',
+    description: 'Read a page of an authorized shared or personal knowledge document using document_id returned by erp_knowledge_search or explicitly referenced by the user via @[name](knowledge-doc:shared:<id>) or @[name](knowledge-doc:personal:<id>). Pass scope="personal" for personal references and scope="shared" (default) for shared documents. Access is checked again on every read. Cite document_name and chunk_index, and respect truncated markers. Use returned citation_url values unchanged for numbered Markdown source links beside supported claims; never invent source links. Use page and total_chunks to request more context when needed. If access has been revoked or the source changed, do not answer from an older excerpt as if it were current.',
     parameters: {
-      document_id: { type: 'string', required: true, description: 'document_id returned by erp_knowledge_search.' },
+      document_id: { type: 'string', required: true, description: 'Shared document_id or personal file_id from knowledge search or an explicit user reference.' },
+      scope: { type: 'string', enum: ['shared', 'personal'], description: 'Document scope: "shared" (default) or "personal".' },
       page: { type: 'integer', description: 'Page number starting at 1; default 1.' },
       page_size: { type: 'integer', description: 'Chunks per page, 1 to 20; default 10.' },
     },
@@ -697,7 +867,9 @@ function registerTools(ctx: Context, config: Config, desktopBridge?: DesktopErpB
     timeoutMs: config.timeoutMs + 2_000,
     async execute(args, exec) {
       return executeApi({ method: 'POST', path: '/api/knowledge/read', body: {
-        document_id: args.document_id, page: args.page ?? 1, page_size: args.page_size ?? 10,
+        document_id: args.document_id,
+        ...args.scope === undefined ? {} : { scope: args.scope },
+        page: args.page ?? 1, page_size: args.page_size ?? 10,
       } }, exec)
     },
     presentCall: args => ({ card: 'generic', title: '读取知识文档正文', kind: 'read', rawInput: args }),

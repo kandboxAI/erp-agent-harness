@@ -53,6 +53,8 @@ export type {
   ISessions, SessionReference, SessionRetainInfo, SessionRetainOptions, SessionTarget,
 } from './contract/sessions.ts'
 export { MutableSessionEventSource } from './contract/events.ts'
+export { EXTERNAL_TURN_SEQ_STRIDE } from './contract/sessions.ts'
+export type { ExternalSessionLiveSnapshot, ExternalSessionMessage, ExternalSessionSource } from './contract/sessions.ts'
 export type {
   AssistantLiveChunkEvent,
   SessionAssistantSettlementEntry,

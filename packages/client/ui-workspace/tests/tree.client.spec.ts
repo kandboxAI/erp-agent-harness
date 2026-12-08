@@ -829,6 +829,24 @@ describe('deriveSearchResults', () => {
     expect(deriveSearchResults(list(), [], '  ', noArchive, 'default', noAttention, { items: [], hasMore: true }, 3))
       .toEqual({ items: [], hasMore: false })
   })
+
+  it('hides ERP shared-collaboration execution workspaces and sessions from the ordinary sidebar', () => {
+    const collabPath = 'C:/Users/Test/DSH/Collaboration/0190f4c0-0000-7000-8000-000000000001/共享库'
+    const sessions = list(
+      summary('normal', 20, 'C:/Users/Test/normal'),
+      summary('collab-ws-session', 30, collabPath),
+      summary('collab-loose-session', 40, collabPath),
+    )
+    const workspaces = [
+      { ...workspace('ws-normal', ['normal'], 'normal'), path: 'C:/Users/Test/normal' },
+      { ...workspace('ws-collab', ['collab-ws-session'], '共享库'), path: collabPath },
+    ]
+    const groups = deriveGroups(sessions, workspaces, rowState(), noAttention, { expandedGroups: ['ws-normal', 'ws-collab'] })
+    expect(groups.map(group => group.key)).toEqual(['ws-normal'])
+    expect(groups[0]?.sessions.map(session => session.id)).toEqual([sid('normal')])
+    const flat = deriveFlat(sessions, sessions.ids, rowState(), noAttention)
+    expect(flat.map(session => session.id)).toEqual([sid('normal')])
+  })
 })
 
 describe('createWorkspaceViewStore', () => {

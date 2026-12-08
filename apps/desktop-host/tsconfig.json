@@ -85,6 +85,15 @@
     },
     {
       "path": "../../packages/core/tools"
+    },
+    {
+      "path": "../../packages/api/workspace-files/tsconfig.host.json"
+    },
+    {
+      "path": "../../packages/session-query/session-query"
+    },
+    {
+      "path": "../../packages/document/office-to-pdf"
     }
   ]
 }

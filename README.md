@@ -58,3 +58,7 @@ DeepSeek Harness is in developer preview and may introduce breaking changes. The
 [MIT](LICENSE)
 
 See [third-party notices](THIRD_PARTY_NOTICES.md) for dependency licenses.
+
+## Knowledge library
+
+The ERP desktop library supports private files, authorized shared libraries, human-confirmed delivery uploads, document previews and shared conversations. Enable the matching ERP `knowledge` plugin, prepare its database and WeKnora connection, and sign in to ERP. The sidebar library uses the current account; access is checked again on every operation and cleared on account changes. See [ERP knowledge setup](https://github.com/kandboxAI/ai-native-erp/blob/main/plugins/knowledge/docs/README.md).

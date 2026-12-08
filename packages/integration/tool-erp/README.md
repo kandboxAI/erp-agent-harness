@@ -77,6 +77,8 @@ Discovery posts to `/api/harness/discovery`: search by question, describe select
 
 -----
 
+Knowledge references can select shared libraries, shared documents, personal libraries and personal documents. The human reference picker uses a fixed read-only ERP endpoint without requiring model-tool capability; model searches and reads still use the current ERP permissions and ownership. Personal results and citation URLs carry `scope: personal`, with source snapshots rechecked when opening content. Library and document selections form a union when explicitly requested; omitting selections uses the authorized default scope.
+
 <a id="model-experience"></a>
 ## Model Experience
 

@@ -9,6 +9,17 @@ function isWindowsStylePath(value: string): boolean {
   return /^[A-Za-z]:[/\\]/.test(value) || value.startsWith('\\\\')
 }
 
+/** Identify the workspace directory created by the ERP shared-library entry. */
+export function isSharedKnowledgeWorkspace(path?: string, home?: string): boolean {
+  if (!path) return false
+  const normalized = path.replaceAll('\\', '/').replace(/\/+$/u, '')
+  const match = /^(.*)\/DSH\/Collaboration\/[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}\/[^/]+$/iu.exec(normalized)
+  if (!match) return false
+  if (!home) return true
+  const root = home.replaceAll('\\', '/').replace(/\/+$/u, '')
+  return isWindowsStylePath(home) ? match[1]?.toLowerCase() === root.toLowerCase() : match[1] === root
+}
+
 /**
  * Whether a path is absolute in either spelling the Host accepts: POSIX (`/a/b`) or Windows drive or UNC.
  * @param path - the path to classify.

@@ -18,7 +18,8 @@ export function withKnowledgeCitations<T>(value: T): T {
     if (!record(chunk) || typeof document.document_id !== 'string' || !DOCUMENT_ID.test(document.document_id)
       || typeof document.source_hash_snapshot !== 'string' || !SNAPSHOT.test(document.source_hash_snapshot)
       || typeof chunk.chunk_no !== 'string' || !CHUNK_NO.test(chunk.chunk_no)) return chunk
-    return { ...chunk, citation_url: `dsh-resource://knowledge/${document.document_id}/${document.source_hash_snapshot}/${chunk.chunk_no}` }
+    const prefix = document.scope === 'personal' ? 'dsh-resource://knowledge/personal/' : 'dsh-resource://knowledge/'
+    return { ...chunk, citation_url: `${prefix}${document.document_id}/${document.source_hash_snapshot}/${chunk.chunk_no}` }
   }
   if (Array.isArray(value.results)) return { ...value, results: value.results.map((row: unknown) => record(row) ? cite(row, row) : row) }
   if (Array.isArray(value.chunks)) return { ...value, chunks: value.chunks.map(row => cite(row, value)) }

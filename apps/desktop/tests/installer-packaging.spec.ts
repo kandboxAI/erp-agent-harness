@@ -132,6 +132,18 @@ describe('installer preparation preserves application dependencies', () => {
       const config = createElectronBuilderConfig({ ...env, DSH_DESKTOP_UNSIGNED: '1' }, 'win32', 'x64')
       expect(config.productName).toBe('DeepSeek Harness')
       expect(config.extraMetadata).toMatchObject({ erpApiUrl: env.ERP_API_URL, erpLocalTest: true })
+      expect(config.extraMetadata).not.toHaveProperty('erpPreviewStorageOrigins')
+      const preview = createElectronBuilderConfig({ ...env, DSH_DESKTOP_UNSIGNED: '1',
+        ERP_PREVIEW_STORAGE_ORIGINS: ' https://files.example.com/ , https://archive.example.com ',
+      }, 'win32', 'x64')
+      expect(preview.extraMetadata).toMatchObject({
+        erpPreviewStorageOrigins: 'https://files.example.com,https://archive.example.com',
+      })
+      for (const origin of ['http://files.example.com', 'https://user:secret@files.example.com', 'https://files.example.com/path']) {
+        expect(() => createElectronBuilderConfig({ ...env, DSH_DESKTOP_UNSIGNED: '1',
+          ERP_PREVIEW_STORAGE_ORIGINS: origin,
+        }, 'win32', 'x64')).toThrow('ERP_PREVIEW_STORAGE_ORIGINS')
+      }
       expect(config.artifactName).toContain('erp-client-')
       const independent = createElectronBuilderConfig({ ...env, DSH_DESKTOP_UNSIGNED: '1', DSH_DESKTOP_BUILD_VERSION: '1.0.0' }, 'win32', 'x64')
       expect(independent.extraMetadata).toMatchObject({ version: '1.0.0' })

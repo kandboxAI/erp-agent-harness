@@ -28,7 +28,7 @@ function mount(baseUrl: string, decision?: 'allowed-once' | 'rejected'): {
   bind: (sessionId: string, accessToken: string | null) => Promise<Response>
   bindRaw: (body: string) => Promise<Response>
   approvalReasons: string[]
-  picker: (sessionId: string, query: string) => Promise<Response>
+  picker: (sessionId: string, query: string, extra?: Record<string, string>) => Promise<Response>
   citation: (body: object) => Promise<Response>
 } {
   const tools = new Map<string, ToolDefinition>()
@@ -73,9 +73,9 @@ function mount(baseUrl: string, decision?: 'allowed-once' | 'rejected'): {
     query,
     discover,
     approvalReasons,
-    picker: (sessionId, query) => {
+    picker: (sessionId, query, extra) => {
       if (pickerRoute === undefined) throw new Error('Knowledge picker not mounted')
-      return pickerRoute(new Request(`http://dsh.invalid/api/erp/knowledge-bases?${new URLSearchParams({ sessionId, query })}`))
+      return pickerRoute(new Request(`http://dsh.invalid/api/erp/knowledge-bases?${new URLSearchParams({ sessionId, query, ...extra })}`))
     },
     bind: (sessionId, accessToken) => route(new Request('http://dsh.invalid/api/erp/credential', {
       method: 'POST', headers: { 'content-type': 'application/json' },
@@ -141,6 +141,90 @@ describe('ERP tools', () => {
     await search.execute({ query: '制度', knowledge_base_ids: [] }, exec)
     expect(requests.at(-1)?.body).toEqual({ query: '制度', limit: 5, knowledge_base_ids: [] })
     expect((await picker('unbound-session', '')).status).toBe(401)
+  })
+
+  it('scopes search and read calls for knowledge-doc and personal knowledge references', async () => {
+    const sharedDocId = '01900000-0000-7000-8000-000000000041'
+    const personalFileId = '01900000-0000-7000-8000-000000000042'
+    const requests: Record<string, unknown>[] = []
+    const baseUrl = await serverFor((request, response) => {
+      void (async () => {
+        const chunks: Buffer[] = []
+        for await (const chunk of request) chunks.push(chunk as Buffer)
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>
+        requests.push(body)
+        response.setHeader('content-type', 'application/json')
+        if (body.path === '/api/knowledge/readable-reference-options') {
+          response.end(JSON.stringify({ code: 0, data: { status: 200, ok: true, data: {
+            bases: [{ scope: 'personal', knowledge_base_id: 'personal', knowledge_base_name: '我的知识库' }],
+            documents: [{ scope: 'personal', document_id: personalFileId, document_name: '工作方案.docx', knowledge_base_name: '我的知识库' }],
+          } } }))
+        } else if (body.path === '/api/knowledge/read') {
+          response.end(JSON.stringify({ code: 0, data: { status: 200, ok: true, data: {
+            scope: 'personal', document_id: personalFileId, document_name: '工作方案.docx',
+            source_hash_snapshot: 'c'.repeat(64), page: 1, page_size: 10, total_chunks: 1,
+            chunks: [{ chunk_no: 'p-1', chunk_index: 0, content: '个人工作方案片段', truncated: false }],
+          } } }))
+        } else {
+          response.end(JSON.stringify({ code: 0, data: { status: 200, ok: true, data: { results: [], recall_state: 'empty_authorized_scope' } } }))
+        }
+      })().catch(() => { response.statusCode = 500; response.end() })
+    })
+    const { tools, bind, picker } = mount(baseUrl)
+    await bind('doc-session', 'alice-token')
+    const pickerResponse = await picker('doc-session', '工作方案', { includeDocs: '1', includePersonal: '1' })
+    expect(await pickerResponse.json()).toEqual({
+      bases: [{ scope: 'personal', knowledge_base_id: 'personal', knowledge_base_name: '我的知识库' }],
+      documents: [{ scope: 'personal', document_id: personalFileId, document_name: '工作方案.docx', knowledge_base_name: '我的知识库' }],
+    })
+    expect(requests.shift()).toEqual({
+      method: 'POST', path: '/api/knowledge/readable-reference-options',
+      body: { query: '工作方案', include_personal: true, limit: 50 },
+    })
+
+    const search = tools.get('erp_knowledge_search')!
+    const read = tools.get('erp_knowledge_read_document')!
+    let text = `@[工作方案.docx](knowledge-doc:personal:${personalFileId}) 请总结重点`
+    const exec = { signal: new AbortController().signal, agent: { session: {
+      id: 'doc-session', deriveMessages: () => [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] }],
+    } } } as never
+    await search.execute({ query: '重点', knowledge_base_ids: ['01900000-0000-7000-8000-000000000099'] }, exec)
+    expect(requests.at(-1)?.body).toEqual({ query: '重点', limit: 5, personal_file_ids: [personalFileId] })
+
+    text = `@[规章.md](knowledge-doc:shared:${sharedDocId}) 与 @[我的知识库](knowledge-base:personal)`
+    await search.execute({ query: '规章' }, exec)
+    expect(requests.at(-1)?.body).toEqual({ query: '规章', limit: 5, document_ids: [sharedDocId], include_personal: true })
+
+    const readResult = await read.execute({ document_id: personalFileId, scope: 'personal' }, exec) as {
+      data: { chunks: { citation_url?: string }[] }
+    }
+    expect(requests.at(-1)?.body).toEqual({ document_id: personalFileId, scope: 'personal', page: 1, page_size: 10 })
+    expect(readResult.data.chunks[0]?.citation_url).toBe(`dsh-resource://knowledge/personal/${personalFileId}/${'c'.repeat(64)}/p-1`)
+
+    // 同时引用共享知识库和共享文档时，自动启用 reference_union=true 避免误取交集。
+    const sharedBaseId = '01900000-0000-7000-8000-000000000043'
+    text = `@[运营制度](knowledge-base:${sharedBaseId}) 与 @[规章.md](knowledge-doc:shared:${sharedDocId})`
+    await search.execute({ query: '规章' }, exec)
+    expect(requests.at(-1)?.body).toEqual({
+      query: '规章', limit: 5,
+      knowledge_base_ids: [sharedBaseId],
+      document_ids: [sharedDocId],
+      reference_union: true,
+    })
+
+    // 多人共享会话中强制禁止访问个人知识库（包括 @kb: 选项与模型搜索/读正文）。
+    await bind('erp-shared-collab-1', 'alice-token')
+    await picker('erp-shared-collab-1', '工作方案', { includeDocs: '1', includePersonal: '1' })
+    expect(requests.at(-1)).toEqual({
+      method: 'POST', path: '/api/knowledge/readable-reference-options',
+      body: { query: '工作方案', include_personal: false, limit: 50 },
+    })
+    const sharedExec = { signal: new AbortController().signal, agent: { session: {
+      id: 'erp-shared-collab-1',
+      deriveMessages: () => [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: `@[工作方案.docx](knowledge-doc:personal:${personalFileId})` }] }],
+    } } } as never
+    await expect(search.execute({ query: '重点' }, sharedExec)).rejects.toThrow('共享会话不支持访问个人知识库')
+    await expect(read.execute({ document_id: personalFileId, scope: 'personal' }, sharedExec)).rejects.toThrow('共享会话不支持访问个人知识库')
   })
   it('selects a real knowledge base and creates only a confirmed draft with returned identifiers', async () => {
     const calls: { path: string | undefined; body: Record<string, unknown> }[] = []
@@ -325,7 +409,7 @@ describe('ERP tools', () => {
     })
     const { discover, bind } = mount(baseUrl)
     await bind('session-a', 'alice-token')
-    await expect(discover.execute({ action: 'search', question: '教师学历结构' }, execution('session-a')))
+    await expect(discover.execute({ action: 'search', question: '供应商分类统计' }, execution('session-a')))
       .resolves.toMatchObject({ data: { catalog_revision: 'sha256:test' } })
     expect(requestedPath).toBe('/api/harness/discovery')
     expect(authorization).toBe('Bearer alice-token')
@@ -368,13 +452,13 @@ describe('ERP tools', () => {
       })().then(() => {
         response.setHeader('content-type', 'application/json')
         response.end(JSON.stringify({ code: 0, data: { status: 200, ok: true,
-          data: { list: [{ id: 'teacher-1', student_count: 30 }] } } }))
+          data: { list: [{ id: 'warehouse-1', stock_item_count: 30 }] } } }))
       })
     })
     const { api, bind } = mount(baseUrl)
     await bind('session-a', 'alice-token')
     await expect(api.execute({ method: 'POST', path: '/api/organization/list', body: { keyword: 'warehouse' } }, execution('session-a')))
-      .resolves.toMatchObject({ data: { list: [{ id: 'teacher-1', student_count: 30 }] } })
+      .resolves.toMatchObject({ data: { list: [{ id: 'warehouse-1', stock_item_count: 30 }] } })
     expect(requestedPath).toBe('/api/harness/api')
     expect(requestedBody).toEqual({ method: 'POST', path: '/api/organization/list', body: { keyword: 'warehouse' } })
   })
@@ -435,11 +519,11 @@ describe('ERP tools', () => {
     })
     const { query, bind } = mount(baseUrl)
     await bind('session-a', 'alice-token')
-    const result = await query.execute({ operation: 'query', resource: 'education.studentGroup', fields: ['id'] }, execution('session-a'))
+    const result = await query.execute({ operation: 'query', resource: 'inventory.warehouse', fields: ['id'] }, execution('session-a'))
     expect(result).toEqual({ code: 0, data: { policy_version: 1, rows: [{ id: 'row-1' }] } })
     expect(received).toEqual({
       path: '/api/harness/query', authorization: 'Bearer alice-token', key: undefined,
-      body: { operation: 'query', resource: 'education.studentGroup', fields: ['id'] },
+      body: { operation: 'query', resource: 'inventory.warehouse', fields: ['id'] },
     })
   })
 
@@ -450,7 +534,7 @@ describe('ERP tools', () => {
     })
     const { query, bind } = mount(baseUrl)
     await bind('session-a', 'alice-token')
-    await expect(query.execute({ operation: 'query', resource: 'education.instructor' }, execution('session-a')))
+    await expect(query.execute({ operation: 'query', resource: 'inventory.supplier' }, execution('session-a')))
       .rejects.toThrow('受控查询策略')
   })
 

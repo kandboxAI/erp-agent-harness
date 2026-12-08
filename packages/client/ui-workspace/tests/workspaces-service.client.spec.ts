@@ -161,6 +161,9 @@ class FakeSessions implements ISessions {
       && item.release.mock.calls.length === 0)?.reference.binding)
   declare readonly using: ISessions['using']
   declare readonly retainInfo: ISessions['retainInfo']
+  declare readonly registerExternal: ISessions['registerExternal']
+  readonly isExternal = () => false
+  declare readonly reloadExternal: ISessions['reloadExternal']
   declare readonly searchResultLimit: ISessions['searchResultLimit']
   declare readonly refresh: ISessions['refresh']
   declare readonly search: ISessions['search']

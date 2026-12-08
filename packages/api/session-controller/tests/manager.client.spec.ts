@@ -1552,6 +1552,27 @@ describe('connected generation', () => {
     expect(remote.session.page).toHaveBeenCalledTimes(historyCallsBefore)
   })
 
+  it('preserves external session projections across reconnects', async ({ mock, remote }) => {
+    remote.session.list.mockImplementation(() => Promise.resolve(ok({ items: [] as never[] })))
+    const manager = makeManager(mock, remote)
+    const externalId = 'erp-shared-reconnect' as SessionId
+    manager.externalSources.set(externalId, {
+      title: '共享会话',
+      read: async () => ({ ok: true, value: { hasMore: false, messages: [] } }),
+      send: async () => ({ ok: true, value: { accepted: true } }),
+      ensureExecutionSession: async () => S1,
+    })
+    const externalSession = manager.get(externalId)
+    try {
+      await externalSession.open()
+      expect(externalSession.projections.get('modelSelection')).toEqual({ lastUsed: null, next: null })
+      manager.handleConnected()
+      expect(externalSession.projections.get('modelSelection')).toEqual({ lastUsed: null, next: null })
+    } finally {
+      await manager.dispose()
+    }
+  })
+
   it('retains the durable parent address and refreshes that parent across reconnect', async ({ mock, remote }) => {
     const address = {
       parentSessionId: S1,

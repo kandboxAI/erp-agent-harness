@@ -318,6 +318,18 @@ export class TestSessions implements ISessions {
   /** The wire schema's `session.search` result bound (production parity). */
   readonly searchResultLimit = SESSION_SEARCH_RESULT_LIMIT
 
+  registerExternal(): never {
+    throw new Error('test sessions: external Sessions are not supported by this fixture')
+  }
+
+  isExternal(): boolean {
+    return false
+  }
+
+  reloadExternal(): Promise<void> {
+    return Promise.reject(new Error('test sessions: external Sessions are not supported by this fixture'))
+  }
+
   /** Replaceable search behavior (see {@link TestSessions.stubSearch}). */
   private searchStub: ((query: string, signal: AbortSignal) => { items: SessionSearchResultItem[]; hasMore: boolean }) | undefined
   private createStub: ((opts: Parameters<ISessions['create']>[0]) => Promise<SessionId>) | undefined

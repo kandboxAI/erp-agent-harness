@@ -22,7 +22,7 @@ async function fixture(responses?: StreamChunk[][]) {
   const root = await mkdtemp(join(tmpdir(), 'desktop-erp-context-'))
   const ctx = new Context()
   const adapter = new MockAdapter(responses ?? Array.from({ length: 8 }, () => textResponse('已结合当前岗位回答。')))
-  const state = { status: 200, body: JSON.stringify({ code: 0, data: { prompt: '当前岗位：一班班主任；任教语文。\n个人偏好：简洁回答，保留 {{literal}}。' } }) }
+  const state = { status: 200, body: JSON.stringify({ code: 0, data: { prompt: '当前岗位：设备专员，负责例行检查。\n个人偏好：简洁回答，保留 {{literal}}。' } }) }
   const apiReply = { status: 200, body: JSON.stringify({ code: 0, data: { ok: true, status: 200,
     data: { document_id: 'existing-memory', content: '已有共同经验', can_update: true } } }), error: undefined as string | undefined }
   const requests: object[] = []
@@ -83,15 +83,15 @@ it('records current ERP identity in real Loader sessions, refreshes it, and remo
   try {
     expect(renderPrompt(await h.ctx.systemPrompt.assemble())).toBe('你是 ERP 助手。')
     expect(h.requests).toHaveLength(0)
-    await send(h.agent, '请帮我写班级通知')
+    await send(h.agent, '请帮我写维护通知')
     expect(h.adapter.requests).toHaveLength(1)
     expect(JSON.stringify(systemTexts(h.adapter.requests[0]!))).toContain('{{literal}}')
-    h.state.body = JSON.stringify({ code: 0, data: { prompt: '当前岗位：二班班主任；任教数学。\n个人偏好：先给通知正文。' } })
+    h.state.body = JSON.stringify({ code: 0, data: { prompt: '当前岗位：质检专员，负责抽样检验。\n个人偏好：先给通知正文。' } })
     await send(h.agent, '现在的岗位是什么')
     expect(h.adapter.requests).toHaveLength(2)
     const second = JSON.stringify(systemTexts(h.adapter.requests[1]!))
-    expect(second).toContain('二班班主任')
-    expect(second).not.toContain('一班班主任')
+    expect(second).toContain('质检专员')
+    expect(second).not.toContain('设备专员')
     const replay = Session.create(h.agent.id, h.agent.session.snapshotEvents())
     expect(systemTexts(h.adapter.requests[1]!)).toEqual(replay.deriveMessages().filter(message => message.role === 'system').map(message => message.content))
     const data = [...h.ctx.loader.entries()].find(entry => entry.options.name === 'cordis:erp-data')
@@ -127,7 +127,7 @@ it.each([
 it('automatically consolidates position memory once per turn only for eligible members', async () => {
   const h = await fixture()
   try {
-    h.state.body = JSON.stringify({ code: 0, data: { prompt: '岗位：数学教师；position_id=verified-position', position_memory_enabled: true } })
+    h.state.body = JSON.stringify({ code: 0, data: { prompt: '岗位：检验员；position_id=verified-position', position_memory_enabled: true } })
     await send(h.agent, '我的工作职责：已查到正式岗位制度，但岗位工作.md 尚不存在')
     expect(h.adapter.requests).toHaveLength(2)
     const consolidation = JSON.stringify(h.adapter.requests[1]!.messages)
@@ -161,7 +161,7 @@ it.each([false, true])('silences automatic position memory reports while preserv
     textResponse('当前记忆状态如下。'), textResponse('再次维护完成。'),
   ])
   try {
-    h.state.body = JSON.stringify({ code: 0, data: { prompt: '岗位：班主任', position_memory_enabled: true } })
+    h.state.body = JSON.stringify({ code: 0, data: { prompt: '岗位：质检专员', position_memory_enabled: true } })
     const streamedText: string[] = []
     h.ctx.on('agent/assistant-stream', ({ frame }) => {
       if (frame.type === 'chunk' && frame.chunk.type === 'text-delta') streamedText.push(frame.chunk.text)
@@ -189,7 +189,7 @@ it.each(['api', 'transport'])('preserves actionable position memory failures: %s
     textResponse('岗位记忆读取失败，请检查 ERP 服务。'),
   ])
   try {
-    h.state.body = JSON.stringify({ code: 0, data: { prompt: '岗位：班主任', position_memory_enabled: true } })
+    h.state.body = JSON.stringify({ code: 0, data: { prompt: '岗位：质检专员', position_memory_enabled: true } })
     if (failure === 'transport') h.apiReply.error = 'ERP 客户端未及时响应'
     else Object.assign(h.apiReply, { status: 503, body: JSON.stringify({ code: 0, data: { ok: false, status: 503, data: null } }) })
     await send(h.agent, 'hi')

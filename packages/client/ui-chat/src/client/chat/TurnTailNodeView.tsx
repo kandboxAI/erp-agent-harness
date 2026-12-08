@@ -64,6 +64,7 @@ export const TurnTailNodeView = memo(function TurnTailNodeView({
       <MessageIconActions
         text={assistantText(closing.blocks)}
         time={closing.time}
+        seq={closing.finalNode.seq}
         clock="end"
         // The branch action owns boundary resolution: it sends the real
         // turn/end seq it already has, and the Host cuts exactly there.

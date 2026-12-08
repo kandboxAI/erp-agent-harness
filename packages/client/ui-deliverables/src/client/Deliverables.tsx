@@ -35,6 +35,13 @@ export interface DeliverablesInjected {
   openChanged: PresentedOpenController['openChanged']
   /** Open one turn's review in the right Sidebar on the file at an index. */
   openChangesReview: (coordinates: ChangesReviewCoordinates, index: number) => void
+  /** Translate a synthetic seq inside an external Session back to its backing local Session and seq. */
+  resolveCoordinates?: (
+    sessionId: SessionStandardProps['sessionId'],
+    seq: number,
+  ) => { readonly sessionId: SessionStandardProps['sessionId']; readonly seq: number } | undefined
+  /** Resolve the backing local execution Session id for an external Session. */
+  resolveExecutionSession?: (sessionId: SessionStandardProps['sessionId']) => SessionStandardProps['sessionId'] | undefined
 }
 
 /**
@@ -68,22 +75,30 @@ export function DeliverablesTail(props: PropsRuntime<'conversation.chat.turnTail
 export function Deliverables({
   matched, openFile, useContextMenu, t, sessionId, useSessions, openPresented, openChangesReview, usePresentedOpen, usePresentedHost,
   useChangesDiff, loadChangesDiff, useChangesSummary, reloadPresentedHost, loadChangesSummary, useShowCodeDiff, renderSlot,
+  resolveCoordinates, resolveExecutionSession,
 }: Pick<TurnTailOwnerProps, 'openFile'> & {
   matched: DeliverablesMatch
 } & PropsLocale<typeof NS> & Pick<SessionStandardProps, 'sessionId'> & Pick<GlobalStandardProps, 'useSessions' | 'useContextMenu'> & InjectFace<DeliverablesInjected> & PropsRenderSlots<'deliverables.file.actions'>) {
   const { getTriggerProps } = useContextMenu()
   const [expanded, setExpanded] = useState(false)
   const showCodeDiff = useShowCodeDiff(value => value)
-  const cwd = useSessions(state => state.byId[sessionId]?.cwd)
+  const effectiveSessionId = resolveExecutionSession?.(sessionId) ?? sessionId
+  const cwd = useSessions(state => state.byId[effectiveSessionId]?.cwd)
   const states = usePresentedOpen(value => value)
   const host = usePresentedHost(value => value)
   const announced = showCodeDiff ? matched.changes : null
-  const summary = useChangesSummary(value => announced === null ? undefined : value[changesSummaryUrl(sessionId, announced.seq)])
+  const changesCoord = announced === null ? undefined : resolveCoordinates?.(sessionId, announced.seq)
+  const changesSessionId = changesCoord?.sessionId ?? sessionId
+  const changesSeq = changesCoord?.seq ?? announced?.seq
+  const summary = useChangesSummary(value =>
+    announced === null || changesSeq === undefined ? undefined : value[changesSummaryUrl(changesSessionId, changesSeq)])
   useEffect(() => {
-    if (announced !== null && summary === undefined) void loadChangesSummary(sessionId, announced.seq)
-  }, [announced, summary, sessionId, loadChangesSummary])
-  const changes = announced !== null && typeof summary === 'object' && summary.files.length > 0
-    ? { seq: announced.seq, ...summary }
+    if (announced !== null && changesSeq !== undefined && summary === undefined) {
+      void loadChangesSummary(changesSessionId, changesSeq)
+    }
+  }, [announced, summary, changesSessionId, changesSeq, loadChangesSummary])
+  const changes = announced !== null && changesSeq !== undefined && typeof summary === 'object' && summary.files.length > 0
+    ? { seq: changesSeq, ...summary }
     : null
   const collapsible = matched.presented.length > COLLAPSED_PRESENTED_COUNT
   const presented = collapsible && !expanded
@@ -94,8 +109,8 @@ export function Deliverables({
   }, [host, reloadPresentedHost])
   return <>
     {changes !== null && <ChangedFiles changes={changes} cwd={cwd} t={t}
-      sessionId={sessionId} useChangesDiff={useChangesDiff} loadChangesDiff={loadChangesDiff}
-      openReview={(index) => { openChangesReview({ sessionId, seq: changes.seq, turn: changes.turn }, index) }} />}
+      sessionId={changesSessionId} useChangesDiff={useChangesDiff} loadChangesDiff={loadChangesDiff}
+      openReview={(index) => { openChangesReview({ sessionId: changesSessionId, seq: changes.seq, turn: changes.turn }, index) }} />}
     {matched.presented.length > 0 && <div
       className={css.root}
       data-after-changes={changes !== null || undefined}
@@ -106,18 +121,23 @@ export function Deliverables({
       </div>}
       {host !== null && host !== 'error' && !host.available && <span className={css.hostStatus}>{t('presented.unavailable')}</span>}
       <div className={css.presented} data-presented-files-row data-single={matched.presented.length === 1 ? true : undefined}>
-        {presented.map(file => <PresentedFileCard key={`${file.seq}:${file.index}`} file={file} cwd={cwd}
-          phase={states[presentedFileUrl(sessionId, file.seq, file.index)]}
-          host={host === 'error' ? null : host} t={t}
-          onPreview={() => { openFile(file.path) }}
-          contextMenuProps={getTriggerProps({ kind: 'file', value: { sessionId, path: file.path } })}
-          actions={renderSlot('deliverables.file.actions', {
-            actionUrl: presentedFileUrl(sessionId, file.seq, file.index),
-            available: host !== null && host !== 'error' && host.available,
-            pending: states[presentedFileUrl(sessionId, file.seq, file.index)] === 'opening'
-              || states[presentedFileUrl(sessionId, file.seq, file.index)] === 'revealing',
-            onAction: (action, application) => openPresented(sessionId, file.seq, file.index, action, application),
-          })} />)}
+        {presented.map((file) => {
+          const coord = resolveCoordinates?.(sessionId, file.seq)
+          const fileSessionId = coord?.sessionId ?? sessionId
+          const fileSeq = coord?.seq ?? file.seq
+          const url = presentedFileUrl(fileSessionId, fileSeq, file.index)
+          return <PresentedFileCard key={`${file.seq}:${file.index}`} file={file} cwd={cwd}
+            phase={states[url]}
+            host={host === 'error' ? null : host} t={t}
+            onPreview={() => { openFile(file.path) }}
+            contextMenuProps={getTriggerProps({ kind: 'file', value: { sessionId: fileSessionId, path: file.path } })}
+            actions={renderSlot('deliverables.file.actions', {
+              actionUrl: url,
+              available: host !== null && host !== 'error' && host.available,
+              pending: states[url] === 'opening' || states[url] === 'revealing',
+              onAction: (action, application) => openPresented(fileSessionId, fileSeq, file.index, action, application),
+            })} />
+        })}
       </div>
       {collapsible && <button type="button" className={css.toggle}
         aria-expanded={expanded}

@@ -658,6 +658,18 @@ describe('workspace browser rows', () => {
     expect(screen.getByRole('treeitem').querySelector('[data-state="done"]')).not.toBeNull()
   })
 
+  it('uses a people icon for a shared-library workspace and a folder icon for a local workspace', () => {
+    const group: GroupNode = {
+      key: 'project', workspaceId: wid('project'), cwd: 'C:/Users/Test/DSH/Collaboration/0190f4c0-0000-7000-8000-000000000001/资料',
+      createdAt: 0, label: '资料', sessionCount: 0, expanded: false, containsCurrent: false, sessions: [],
+    }
+    const props = { home: 'c:/users/test', onToggle: vi.fn(), onCreate: vi.fn(), t }
+    const view = render(<ProjectRowItem group={group} {...props} />)
+    expect(screen.getByRole('treeitem').querySelector('[data-icon="dsw-icon-users-outline-regular"]')).not.toBeNull()
+    view.rerender(<ProjectRowItem group={{ ...group, cwd: 'C:/Users/Test/资料' }} {...props} />)
+    expect(screen.getByRole('treeitem').querySelector('[data-icon="dsw-icon-users-outline-regular"]')).toBeNull()
+  })
+
   it('gives right-click and the shared button the Workspace row target without changing expansion', () => {
     const openMenu = vi.fn(), onToggle = vi.fn()
     const renderFactorySlot = vi.fn(renderMenuButton)

@@ -82,6 +82,7 @@ async function main(): Promise<void> {
   process.on('message', (message: unknown) => {
     if (typeof message !== 'object' || message === null || !('type' in message)) return
     if (message.type === 'erp-tool-result') { erpTools?.accept(message); return }
+    if (message.type === 'erp-auth-invalidated') { erpTools?.invalidateAuth(); return }
     if (message.type === 'erp-llm-token') {
       if (erpGateway !== undefined && 'token' in message && (message.token === null
         || (typeof message.token === 'string' && message.token.length <= 256))) {

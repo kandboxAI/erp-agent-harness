@@ -399,11 +399,24 @@ async function main(manifest: object): Promise<void> {
   if (erpConfig !== undefined) app.setName('dshDesktopProductName' in manifest ? desktopProductName : 'ERP')
   const erpApiOrigin = erpConfig === undefined ? undefined
     : erpConfig.apiUrl ?? process.env.ERP_API_URL ?? 'http://127.0.0.1:8000'
+  const packagedPreviewStorageOrigins = app.isPackaged && 'erpPreviewStorageOrigins' in manifest
+    && typeof manifest.erpPreviewStorageOrigins === 'string' ? manifest.erpPreviewStorageOrigins : undefined
   let activeHost: DesktopHostProcess | undefined
+
+  let erpPreviewLifetime: AbortController | undefined
+  const revokeErpPreviews = (): void => {
+    activeHost?.invalidateErpAuth()
+    erpPreviewLifetime?.abort()
+    erpPreviewLifetime = undefined
+    for (const view of [mainWindow?.webContents, assistantView?.webContents]) {
+      if (view !== undefined && !view.isDestroyed()) view.send('erp-desktop:erp-preview-invalidated')
+    }
+  }
   const erpLlm = erpApiOrigin === undefined ? undefined
     : new ErpLlmCredentialManager(erpApiOrigin, (url, init) => net.fetch(url, init),
       (token) => { activeHost?.setErpGatewayToken(token) },
       () => {
+        revokeErpPreviews()
         if (erpView !== undefined && !erpView.webContents.isDestroyed()) {
           erpView.webContents.send('erp-desktop:erp-session-expired')
         }
@@ -579,6 +592,7 @@ async function main(manifest: object): Promise<void> {
       hostInspectPort, { ...hostEnvironment, DSH_CLIENT_VERSION: desktopClientVersion(),
         DSH_DESKTOP_SYSTEM_LOCALE: systemLanguages[0] ?? 'en',
         ...erpLlm === undefined ? {} : { DSH_DESKTOP_ERP_MODE: '1', ERP_API_URL: erpApiOrigin,
+          ERP_PREVIEW_STORAGE_ORIGINS: hostEnvironment.ERP_PREVIEW_STORAGE_ORIGINS?.trim() || packagedPreviewStorageOrigins,
           ERP_CLIENT_ID: erpLlm.clientId } }, onFailure,
       primaryRuntime,
       resources, (next) => { platformView.setSession(next) }, (record) => {
@@ -590,6 +604,7 @@ async function main(manifest: object): Promise<void> {
         if (erpLlm === undefined) throw new Error('ERP tools are unavailable')
         if (request.kind === 'feedback-review') return erpLlm.reviewFeedback(request.body ?? null)
         if (request.kind === 'feedback-image') return erpLlm.uploadFeedbackImage(request.body ?? null)
+        if (request.kind === 'material-library') return erpLlm.requestMaterialLibrary(request.path, request.body ?? null)
         if (request.kind === 'api') {
           const result = await erpLlm.requestErpApi(request.method ?? 'GET', request.path, request.body ?? null)
           return result
@@ -888,6 +903,11 @@ async function main(manifest: object): Promise<void> {
       }
       if (backend.host === undefined || hostUrl === undefined || hostCookie === undefined) {
         return Promise.resolve(new Response(null, { status: 503 }))
+      }
+      if (url.pathname === '/api/erp/material-library/preview-pdf'
+        || url.pathname === '/api/erp/material-library/preview-excel') {
+        if (erpPreviewLifetime === undefined) return Promise.resolve(new Response(null, { status: 401 }))
+        return forwardWebRequest(request, hostUrl, hostCookie, erpPreviewLifetime.signal)
       }
       return forwardWebRequest(request, hostUrl, hostCookie)
     }
@@ -1446,6 +1466,7 @@ async function main(manifest: object): Promise<void> {
     assertErpSender(event)
     if (erpLlm === undefined) throw new Error('ERP model gateway unavailable')
     if (action === 'clear') {
+      revokeErpPreviews()
       erpLlm.clear()
       assistantRequested = false
       assistantGeneration += 1
@@ -1456,6 +1477,8 @@ async function main(manifest: object): Promise<void> {
       return
     }
     if (action !== 'bind' || typeof accessToken !== 'string') throw new Error('ERP desktop: invalid session update')
+    revokeErpPreviews()
+    erpPreviewLifetime = new AbortController()
     await erpLlm.bind(accessToken)
   })
   ipcMain.handle('erp-desktop:navigation-ack', (event, ack: unknown) => {

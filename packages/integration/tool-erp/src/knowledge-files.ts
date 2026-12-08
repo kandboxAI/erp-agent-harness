@@ -12,7 +12,7 @@ import { defineTool, type ToolRunContext } from '@deepseek-ai/dsh-tools'
 
 type Execution = Pick<ToolRunContext, 'agent' | 'callId' | 'signal'>
 type BindingId = Branded<'ErpKnowledgeFileBindingId'>
-type Api = (request: { method: 'POST' | 'PUT'; path: string; body: Record<string, string> }, exec: Execution, confirmed?: boolean) => Promise<unknown>
+type Api = (request: { method: 'POST' | 'PUT'; path: string; body: Record<string, string | number> }, exec: Execution, confirmed?: boolean) => Promise<unknown>
 const recordSchema = z.object({
   path: z.string(), sessionId: z.string(), documentId: z.string().nullable(), baseId: z.string(),
   title: z.string(), editToken: z.string().nullable(), lastSavedHash: z.string(), lastPromptedHash: z.string(),
@@ -48,16 +48,19 @@ function status(value: unknown): { editToken: string | null; versionId: string; 
 }
 
 /**
- * Register durable file associations, explicit checks, and checks after successful file-tool writes.
+ * Register durable file associations, sequential delivery upload decisions, and checks after associated file edits.
+ * Skipping any delivery decision ends the upload offer without writing to ERP.
  * @param ctx - Integration plugin scope; filesystem, questions and domain storage activate the file feature together.
  * @param api - Session-bound ERP executor; `confirmed` is supplied only after the human reviewed the frozen file payload.
  * @returns no value; tool registrations and domain lifetime belong to the injected scope.
  */
-export function registerKnowledgeFiles(ctx: Context, api: Api): void {
+export function registerKnowledgeFiles(ctx: Context, api: Api, offerAfterDelivery = true): void {
   ctx.inject(['fs', 'userQuestions', 'storageDomain'], async (scope) => {
     const domain = await scope.storageDomain.open(bindingSpec)
     scope.effect(() => () => domain.close(), 'erp-knowledge-files: storage')
     const files = domain.table('files')
+    // shortcut: 未关联文件的暂缓记录只保留到宿主重启，需要跨重启去重时迁入领域存储。
+    const promptedDeliveries = new Map<BindingId, string>()
     const resolve = async (path: string, exec: Execution) => {
       if (!exec.agent) throw new Error('知识文件操作需要当前会话')
       const cwd = exec.agent.session.header.cwd
@@ -190,6 +193,10 @@ export function registerKnowledgeFiles(ctx: Context, api: Api): void {
       }] })
       const choice = decision.answers.find(item => item.id === 'knowledge-batch-submit')?.selected
       if (choice?.length !== 1 || choice[0] !== '提交审核') return { state: 'deferred' }
+      return saveCandidates(candidates, exec, true)
+    }
+    type Candidate = { local: LocalFile; binding: Binding; current: CurrentVersion }
+    const saveCandidates = async (candidates: Candidate[], exec: Execution, forReview: boolean) => {
       const results = []
       for (const { local, binding, current } of candidates) {
         if (exec.signal.aborted) {
@@ -202,8 +209,8 @@ export function registerKnowledgeFiles(ctx: Context, api: Api): void {
           const saved = await save(local, binding, current, exec)
           documentId = saved.binding.documentId
           stage = 'submit'
-          const submitted = await submit(local, saved.binding, saved.current, exec)
-          results.push({ path: local.target.displayPath, document_id: documentId, state: submitted.state })
+          const submitted = forReview ? await submit(local, saved.binding, saved.current, exec) : saved.current
+          results.push({ path: local.target.displayPath, document_id: documentId, state: submitted?.state ?? 'draft' })
         }
         catch (error) {
           results.push({ path: local.target.displayPath, document_id: documentId,
@@ -212,6 +219,91 @@ export function registerKnowledgeFiles(ctx: Context, api: Api): void {
         }
       }
       return { state: 'processed', results }
+    }
+    const offerDeliverables = async (value: unknown, exec: Execution) => {
+      if (!exec.agent) throw new Error('知识文件操作需要当前会话')
+      // 使用 present 已验证并解析的交付路径，不扫描目录中的脚本或预览文件。
+      const delivered = z.object({ files: z.array(z.object({ path: z.string(), description: z.string().optional() })) }).parse(value).files
+      const locals: LocalFile[] = []
+      const skipped: string[] = []
+      const seen = new Set<BindingId>()
+      for (const file of delivered) {
+        if (extname(file.path).toLowerCase() !== '.md' && !attachmentTypes.has(extname(file.path).toLowerCase())) {
+          skipped.push(`${basename(file.path)}：当前知识库不支持此文件类型`)
+          continue
+        }
+        const local = await read(file.path, exec)
+        const binding = files.get(local.key)
+        if (binding?.state === 'uncertain') throw new Error('上次知识写入结果待核对，请先到 ERP 核对后重新关联文件')
+        if (seen.has(local.key) || binding?.lastSavedHash === local.hash || binding?.lastPromptedHash === local.hash
+            || promptedDeliveries.get(local.key) === local.hash) continue
+        seen.add(local.key)
+        locals.push(local)
+      }
+      if (!locals.length) return { state: skipped.length ? 'unsupported' : 'unchanged', skipped }
+      const defer = () => {
+        for (const local of locals) promptedDeliveries.set(local.key, local.hash)
+        return { state: 'deferred', skipped }
+      }
+      const fileLabels = locals.map((local, i) => `${i + 1}. ${basename(local.target.displayPath.replaceAll('\\', '/'))}`)
+      // 未选文件就结束本次入库，不再询问目标库或上传方式。
+      const fileDecision = await scope.userQuestions.ask({ agent: exec.agent, signal: exec.signal, questions: [{
+        id: 'knowledge-delivery-files', header: '文件入库', question: '交付文件已生成，要将哪些文件上传到知识库？',
+        detail: '仅上传你选中的交付文件。' + (skipped.length ? `\n暂不支持：\n${skipped.join('\n')}` : ''),
+        multiSelect: true, options: [{ label: '全部文件' }, ...fileLabels.map(label => ({ label }))],
+      }] })
+      const selectedFiles = fileDecision.answers.find(item => item.id === 'knowledge-delivery-files')?.selected ?? []
+      if (!selectedFiles.length) return defer()
+      if (selectedFiles.some(label => label !== '全部文件' && !fileLabels.includes(label))) throw new Error('文件选择无效，文件尚未上传')
+      const chosen = locals.filter((_local, i) => selectedFiles.includes('全部文件') || selectedFiles.includes(fileLabels[i] ?? ''))
+      const baseSchema = z.object({ knowledge_base_id: z.string(), knowledge_base_name: z.string() })
+      const bases: z.infer<typeof baseSchema>[] = []
+      let offset = 0
+      while (true) {
+        const page = z.object({ bases: z.array(baseSchema), has_more: z.boolean(), next_offset: z.number().int().nullable() }).parse(
+          data(await api({ method: 'POST', path: '/api/knowledge/base-options', body: { query: '', limit: 50, offset } }, exec)))
+        bases.push(...page.bases)
+        if (!page.has_more) break
+        if (page.next_offset === null || page.next_offset <= offset) throw new Error('知识库列表分页信息无效，请刷新后重试')
+        offset = page.next_offset
+      }
+      if (!bases.length) throw new Error('当前账号没有可上传的知识库，请检查知识贡献权限和目标库许可')
+      const inspection = delivered.some(file => /迎检/.test(`${file.path} ${file.description ?? ''}`))
+      if (inspection) bases.sort((a, b) => Number(b.knowledge_base_name.includes('迎检')) - Number(a.knowledge_base_name.includes('迎检')))
+      const baseLabels = bases.map((base, i) => `${i + 1}. ${base.knowledge_base_name}${inspection && i === 0 && base.knowledge_base_name.includes('迎检') ? '（推荐）' : ''}`)
+      const baseDecision = await scope.userQuestions.ask({ agent: exec.agent, signal: exec.signal, questions: [{
+        id: 'knowledge-delivery-base', header: '目标知识库',
+        question: inspection ? '迎检材料优先存入迎检知识库，请确认目标。' : '请选择这些文件的目标知识库。',
+        options: baseLabels.map(label => ({ label })),
+      }] })
+      const selectedBase = baseDecision.answers.find(item => item.id === 'knowledge-delivery-base')?.selected ?? []
+      if (!selectedBase.length) return defer()
+      const base = selectedBase.length === 1 ? bases[baseLabels.indexOf(selectedBase[0] ?? '')] : undefined
+      if (!base) throw new Error('未选中有效的目标知识库，文件尚未上传')
+      const actionDecision = await scope.userQuestions.ask({ agent: exec.agent, signal: exec.signal, questions: [{
+        id: 'knowledge-delivery-action', header: '上传确认', question: '是否上传所选文件？',
+        detail: '提交后由 ERP 按目标库规则处理；只保存草稿不会发布。',
+        options: [{ label: '提交' }, { label: '只保存草稿' }, { label: '暂不上传' }],
+      }] })
+      const action = actionDecision.answers.find(item => item.id === 'knowledge-delivery-action')?.selected ?? []
+      if (action.length !== 1 || !['提交', '只保存草稿'].includes(action[0] ?? '')) return defer()
+      const candidates: Candidate[] = []
+      for (const local of chosen) {
+        const existing = files.get(local.key)
+        if (existing?.documentId && existing.baseId !== base.knowledge_base_id) throw new Error('文件已关联其他知识库，请选择原知识库后重试')
+        const binding: Binding = existing?.documentId ? existing : {
+          path: local.target.displayPath, sessionId: local.sessionId, documentId: null, baseId: base.knowledge_base_id,
+          title: basename(local.target.displayPath.replaceAll('\\', '/')), editToken: null,
+          lastSavedHash: '', lastPromptedHash: '', previousContent: '', state: 'bound',
+        }
+        const current = await prepare(binding, exec)
+        if (local.attachment && binding.documentId) throw new Error('原件附件修订请在 ERP 上传新版本，本地交付文件仍可使用')
+        if (current && current.editToken === null) throw new Error('当前知识版本不可编辑，请在 ERP 核对审核状态')
+        candidates.push({ local, binding, current })
+      }
+      for (const local of locals) promptedDeliveries.set(local.key, local.hash)
+      return { ...await saveCandidates(candidates, exec, action[0] === '提交'),
+        knowledge_base_id: base.knowledge_base_id, knowledge_base_name: base.knowledge_base_name, skipped }
     }
     scope.effect(() => scope.tools.register(defineTool({
       name: 'erp_knowledge_bind_file',
@@ -259,9 +351,16 @@ export function registerKnowledgeFiles(ctx: Context, api: Api): void {
     })), 'erp-knowledge-files: submit batch tool')
     scope.on('tools/post-execute', async (exec, result, next) => {
       const accepted = await next()
+      if (accepted.kind === 'block' || accepted.value !== undefined || result.isError || exec.parent !== undefined || !exec.agent) return accepted
+      if (exec.name === 'present') {
+        if (!offerAfterDelivery) return accepted
+        let summary: string
+        try { summary = JSON.stringify(await offerDeliverables(result.value, exec)) }
+        catch (error) { summary = `交付文件已保留，知识入库未完成：${error instanceof Error ? error.message : '请在 ERP 核对'}` }
+        return { ...accepted, content: [...accepted.content ?? result.content, { type: 'text', text: summary }] }
+      }
       const path = object(exec.arguments) ? (exec.arguments.file_path ?? exec.arguments.path) : undefined
-      if (accepted.kind === 'block' || accepted.value !== undefined || result.isError || exec.parent !== undefined
-          || !exec.agent || !object(exec.arguments) || typeof path !== 'string'
+      if (!object(exec.arguments) || typeof path !== 'string'
           || !path.toLowerCase().endsWith('.md')
           || !['write', 'edit', 'str_replace_editor'].includes(exec.name)
           || exec.name === 'str_replace_editor' && !['create', 'str_replace', 'insert'].includes(String(exec.arguments.command))) return accepted

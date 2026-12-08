@@ -286,12 +286,13 @@ const renderCommandSlot: React.ComponentProps<typeof CommandNodeView>['renderSlo
   (_key, _owner, opts) => opts?.fallback ?? null
 const renderTurnTailSlot: React.ComponentProps<typeof TurnTailNodeView>['renderSlot'] = () => null
 
-function HarnessChatFlow({ standard, owner, hookContext, renderSlot, useConnectionState }: {
+function HarnessChatFlow({ standard, owner, hookContext, renderSlot, useConnectionState, publishedHistory }: {
   readonly standard: HarnessStandardProps
   readonly owner: ChatFlowOwnerProps
   readonly hookContext: ChatFlowHookContext
   readonly renderSlot: ChatFlowSlotProps['renderSlot']
   readonly useConnectionState: ChatFlowSlotProps['useConnectionState']
+  readonly publishedHistory: boolean
 }) {
   const hooks = useMemo(() => ({
     useGroupAction: CHAT_FLOW_INJECT.hooks.groupAction(standard, hookContext),
@@ -299,7 +300,7 @@ function HarnessChatFlow({ standard, owner, hookContext, renderSlot, useConnecti
   }), [standard, hookContext])
   const { renderSlot: _rootRenderSlot, __renders: _rootRenders, ...shared } = standard
   return <ChatFlow {...shared} {...owner} {...hooks} renderSlot={renderSlot}
-    useConnectionState={useConnectionState} />
+    useConnectionState={useConnectionState} publishedHistory={publishedHistory} />
 }
 
 function HarnessUserOrigin({ useRenderer, owner, options }: {
@@ -384,6 +385,7 @@ function makeHarness(
   init: HarnessUpdate = {},
   sessionOverrides: Partial<TestSessionSnapshot> = {},
   chatSnapshot?: ChatSnapshot,
+  publishedHistory = false,
 ) {
   const {
     chat: initialChat, nodes, partial, runningCalls, turnTimings, turnEnds, turnUsages,
@@ -479,13 +481,13 @@ function makeHarness(
     return renderUserContent(owner as UserContentInput, renderImages, props.t)
   }
   const renderSlot = (key: string, owner: ChatFlowOwnerProps, opts: Parameters<FlowRenderer>[2]) => {
-    if (key === 'conversation.chat.text-interaction') return null
+    if (key === 'conversation.chat.text-interaction' || key === 'conversation.chat.message.metadata') return null
     if (key !== 'conversation.chat.flow') throw new Error(`Undeclared ChatView child: ${key}`)
     if ('renderSlot' in owner || 'useStore' in owner || 'actions' in owner) {
       throw new Error('Flow owner data must not replace its rendering or store authority')
     }
     return <HarnessChatFlow standard={props} owner={owner} hookContext={opts.hookContext} renderSlot={renderFlowSlot}
-      useConnectionState={useConnectionState} />
+      useConnectionState={useConnectionState} publishedHistory={publishedHistory} />
   }
   // SessionProvider seat arrives with the session-scope child declaration;
   // ChatView never invokes it (pass-through stub).
@@ -3475,6 +3477,17 @@ describe('ChatView', () => {
       h.setChat({ runningCalls: [], turnEnds: new Map([[1, 3], [2, 6]]) })
     })
     expect(view.getAllByRole('button', { name: '复制' })).toHaveLength(4)
+  })
+
+  it('shows published replies without a fabricated execution summary', () => {
+    const h = makeHarness({
+      nodes: [user(1, 'published question'), assistant(3, 'published answer', 2)],
+      turnEnds: new Map([[1, 2], [2, 4]]),
+    }, {}, undefined, true)
+    const view = render(<h.ChatView {...h.props} />)
+    expect(view.getByText('published question')).toBeTruthy()
+    expect(view.getByText('published answer')).toBeTruthy()
+    expect(view.container.querySelector('[data-chat-flow-kind="turn-process"]')).toBeNull()
   })
 
   it('the assistant footer omits turn run time', () => {

@@ -25,12 +25,12 @@ describe('ERP navigation browser controller', () => {
     )
     const stop = controller.start()
     source.onmessage?.({ data: JSON.stringify({
-      requestId: 'request-1', path: '/students/list', query: {}, replace: false,
+      requestId: 'request-1', path: '/inventory/suppliers', query: {}, replace: false,
     }) } as MessageEvent<string>)
 
     expect(selectPanel).toHaveBeenCalledWith('erp-web')
-    expect(controller.state.getSnapshot()).toMatchObject({ requestId: 'request-1', path: '/students/list' })
-    await controller.acknowledge({ requestId: 'request-1', ok: true, actualPath: '/students/list' })
+    expect(controller.state.getSnapshot()).toMatchObject({ requestId: 'request-1', path: '/inventory/suppliers' })
+    await controller.acknowledge({ requestId: 'request-1', ok: true, actualPath: '/inventory/suppliers' })
     expect(fetcher).toHaveBeenCalledWith(NAVIGATION_ACK_PATH, expect.objectContaining({ method: 'POST' }))
 
     stop()
@@ -47,7 +47,7 @@ describe('ERP navigation browser controller', () => {
       requestId: 'x', path: '//example.com/system/role/index', query: {}, replace: false,
     }))).toBeUndefined()
     expect(parseNavigationCommand(JSON.stringify({
-      requestId: 'x', path: '/students/list', query: { nested: {} }, replace: false,
+      requestId: 'x', path: '/inventory/suppliers', query: { nested: {} }, replace: false,
     }))).toBeUndefined()
   })
 })

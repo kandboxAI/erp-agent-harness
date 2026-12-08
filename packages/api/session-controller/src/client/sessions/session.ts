@@ -7,7 +7,7 @@ import type { FileAttachmentRef, ImageAttachmentRef } from '@deepseek-ai/dsh-att
 import type { SubagentAddress } from '@deepseek-ai/dsh-subagent/client'
 import type { MessageId } from '@deepseek-ai/dsh-llm/brand'
 import type { UserMessage } from '@deepseek-ai/dsh-llm/types'
-import { SessionLogOffset, SessionSeq, type SessionId } from '@deepseek-ai/dsh-session/types'
+import { SessionLogOffset, SessionSeq, type SessionEvent, type SessionId } from '@deepseek-ai/dsh-session/types'
 import { SessionEventStream } from '../transport.ts'
 import type { SessionJournalChange } from '../transport.ts'
 import type {
@@ -33,6 +33,12 @@ import { isRemoteFailure } from '@deepseek-ai/dsh-api-gateway/client'
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
 import type { RemoteFailure, RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
 import type { SessionRemotes } from './remotes.ts'
+import {
+  EXTERNAL_TURN_SEQ_STRIDE,
+  type ExternalSessionLiveSnapshot,
+  type ExternalSessionMessage,
+  type ExternalSessionSource,
+} from '../contract/sessions.ts'
 import { ProjectionValueStore } from './projection-store.ts'
 import type { ProjectionsBaseline } from './projection-store.ts'
 import { resolvedClientTimeZone } from '../time-zone.ts'
@@ -46,6 +52,92 @@ function projectionsBaseline(value: SessionProjectionBaseline): ProjectionsBasel
     ...value,
     asOfSeq: value.asOfSeq === -1 ? -1 : SessionSeq(value.asOfSeq),
   }
+}
+
+function resequenceEvent(
+  event: SessionEvent,
+  seq: number,
+  turn: number,
+  rpcId?: SessionRequestId,
+): SessionEvent {
+  const data: Record<string, unknown> = { ...event.data }
+  if (typeof data['turn'] === 'number') data['turn'] = turn
+  if (event.type === 'user/message' && rpcId !== undefined) {
+    data['source'] = { kind: 'user', rpcId }
+  }
+  return { ...event, seq: SessionSeq(seq), data } as SessionEvent
+}
+
+function publishedEntries(
+  messages: readonly ExternalSessionMessage[],
+  rpcIds?: ReadonlyMap<number, SessionRequestId>,
+  localSeqs?: Map<number, number>,
+): SessionEventLikeEntry[] {
+  return messages.flatMap(({ id, index: turn, time, role, text, localEvents }) => {
+    const base = (turn - 1) * EXTERNAL_TURN_SEQ_STRIDE
+    const rpcId = role === 'user' ? rpcIds?.get(turn) : undefined
+    if (localEvents !== undefined && localEvents.length > 0) {
+      let stamped = false
+      return localEvents.map((event, offset): SessionEventLikeEntry => {
+        const useRpcId = !stamped && event.type === 'user/message' ? rpcId : undefined
+        if (useRpcId !== undefined) stamped = true
+        const syntheticSeq = base + offset
+        localSeqs?.set(syntheticSeq, event.seq)
+        return { type: 'event', event: resequenceEvent(event, syntheticSeq, turn, useRpcId) }
+      })
+    }
+    const step = 1
+    const content = [{ type: 'text' as const, text }]
+    const events: SessionEvent[] = [
+      { type: 'turn/start', seq: SessionSeq(base), time, data: { turn } },
+      { type: 'step/start', seq: SessionSeq(base + 1), time, data: { turn, step } },
+      role === 'user'
+        ? { type: 'user/message', seq: SessionSeq(base + 2), time, surfaceOp: 'append',
+          data: { role, id: id as MessageId, source: rpcId === undefined ? { kind: 'user' } : { kind: 'user', rpcId }, content } }
+        : { type: 'assistant/message', seq: SessionSeq(base + 2), time, surfaceOp: 'append', data: { turn, step, stream: [],
+          message: { role, id: id as MessageId, source: { kind: 'model', provider: 'published', model: 'published' }, content },
+        } },
+      { type: 'step/end', seq: SessionSeq(base + 3), time, data: { turn, step } },
+      { type: 'turn/end', seq: SessionSeq(base + 4), time, data: { turn, reason: { kind: 'completed' } } },
+    ]
+    return events.map(event => ({ type: 'event' as const, event }))
+  })
+}
+
+function resequenceLiveEntries(
+  entries: readonly SessionEventLikeEntry[],
+  baseSeq: number,
+  baseTurn: number,
+  localSeqs?: Map<number, number>,
+): SessionEventLikeEntry[] {
+  const turnMap = new Map<number, number>()
+  const mapTurn = (original: number): number => {
+    let mapped = turnMap.get(original)
+    if (mapped === undefined) {
+      mapped = baseTurn + turnMap.size + 1
+      turnMap.set(original, mapped)
+    }
+    return mapped
+  }
+  return entries.map((entry, offset): SessionEventLikeEntry => {
+    const seq = baseSeq + offset
+    if (entry.type === 'transient') {
+      return {
+        type: 'transient',
+        event: {
+          ...entry.event,
+          seq,
+          data: { ...entry.event.data, turn: mapTurn(entry.event.data.turn) },
+        },
+      }
+    }
+    localSeqs?.set(seq, entry.event.seq)
+    const rawTurn = 'turn' in entry.event.data && typeof entry.event.data.turn === 'number'
+      ? entry.event.data.turn
+      : undefined
+    const mappedTurn = rawTurn === undefined ? baseTurn + Math.max(turnMap.size, 1) : mapTurn(rawTurn)
+    return { type: 'event', event: resequenceEvent(entry.event, seq, mappedTurn) }
+  })
 }
 
 /** Minimum message count for ordinary history windows. */
@@ -69,6 +161,7 @@ interface PendingHistory {
 
 /** Manager-owned observers of a Session object's local state edges. */
 export interface SessionOptions {
+  external?: ExternalSessionSource
   /** Catalog-discovered address selecting non-activating subagent transport. */
   address?: SubagentAddress
   /**
@@ -149,6 +242,17 @@ export class Session implements SessionFace {
   }>()
   /** Owns the addressed page/follow lifecycle while this Session is open. */
   private events: SessionEventStream | undefined
+  private externalController: AbortController | undefined
+  private externalTimer: ReturnType<typeof setTimeout> | undefined
+  private externalPoll: (() => void) | undefined
+  private externalPolling = false
+  private externalPollQueued = false
+  private externalTail = -1
+  private externalMessages: ExternalSessionMessage[] = []
+  private externalLive: ExternalSessionLiveSnapshot = { running: false, tailEntries: [] }
+  private externalUnsubscribeLive: (() => void) | undefined
+  private externalLocalSeqs = new Map<number, number>()
+  private externalModelSeq = 0
 
   /**
    * Per-session projection value store (push model; see the session-projection
@@ -266,7 +370,10 @@ export class Session implements SessionFace {
     const firstPrompt = this.blankBit && !this.firstPromptPendingTurn
     if (firstPrompt) this.firstPromptPendingTurn = true
     let result: RemoteResult<{ accepted: true }>
-    if (this.address === undefined) {
+    const external = this.options.external
+    if (external !== undefined) {
+      result = await external.send(content, requestId ?? randomUUID() as SessionRequestId, signal)
+    } else if (this.address === undefined) {
       const clientTimeZone = resolvedClientTimeZone()
       result = await this.remote.session.prompt({
         requestId: requestId ?? randomUUID() as SessionRequestId,
@@ -306,6 +413,7 @@ export class Session implements SessionFace {
       return result
     }
     this.acceptPrompt(requestId)
+    if (external !== undefined) this.wakeExternalPoll()
     return result
   }
 
@@ -362,10 +470,15 @@ export class Session implements SessionFace {
    * @returns the cancel result.
    */
   async cancel(): Promise<RemoteResult<{ accepted: true }>> {
+    const external = this.options.external
     const address = this.address
-    const result = address !== undefined
-      ? await this.remote.subagents.interruptByUser(address.childSessionId)
-      : await this.remote.session.cancel({ sessionId: this.sessionId })
+    const result = external !== undefined
+      ? external.cancel !== undefined
+        ? await external.cancel()
+        : { ok: true as const, value: { accepted: true as const } }
+      : address !== undefined
+        ? await this.remote.subagents.interruptByUser(address.childSessionId)
+        : await this.remote.session.cancel({ sessionId: this.sessionId })
     if (!result.ok) {
       this.promptError = { op: 'stop', error: result.error }
       this.notifier.markDirty()
@@ -418,6 +531,26 @@ export class Session implements SessionFace {
   /** Prepend one Turn-aligned page: at least 50 messages and two Turn starts, capped at 500 messages. */
   async loadOlder(): Promise<void> {
     if (this.openState !== 'open' || !this.hasMore || this.loadingOlder) return
+    if (this.options.external !== undefined && this.externalController !== undefined) {
+      const { signal } = this.externalController
+      const before = this.externalMessages[0]?.index ?? Math.floor(this.baseSeq / EXTERNAL_TURN_SEQ_STRIDE) + 1
+      this.loadingOlder = true
+      this.notifier.markDirty()
+      try {
+        const page = await this.options.external.read({ before }, signal)
+        if (!signal.aborted && page.ok) {
+          const seen = new Set(this.externalMessages.map(message => message.index))
+          const older = page.value.messages.filter(message => !seen.has(message.index))
+          this.externalMessages = [...older, ...this.externalMessages].sort((left, right) => left.index - right.index)
+          this.hasMore = page.value.hasMore
+          this.renderExternalWindow()
+        }
+      } finally {
+        this.loadingOlder = false
+        this.notifier.markDirty()
+      }
+      return
+    }
     const events = this.events
     if (events === undefined) return
     this.loadingOlder = true
@@ -499,6 +632,11 @@ export class Session implements SessionFace {
   async resync(): Promise<void> {
     if (this.openState === 'cold') return // never opened: no window to rebuild (doOpen flips to 'loading' synchronously, so cold implies no in-flight open)
     this.openGeneration++
+    this.stopExternal()
+    if (this.options.external !== undefined) {
+      this.retireExternalSubmissions()
+      this.installWindow([], false)
+    }
     const events = this.events
     this.events = undefined
     await events?.dispose()
@@ -570,6 +708,11 @@ export class Session implements SessionFace {
    * Session-object replacement.
    * @param blank - New Session display state after Manager reconciliation.
    */
+  /** Translate a synthetic seq inside an external Session back to its original local Session seq. */
+  resolveExternalLocalSeq(seq: number): number | undefined {
+    return this.externalLocalSeqs.get(seq)
+  }
+
   handleBlank(blank: boolean): void {
     blank = blank && this.projections.values().sessionListMetadata?.blank !== false
     if (blank === this.blankBit) return
@@ -581,6 +724,11 @@ export class Session implements SessionFace {
   /** `api-session/removed` relay: flag the snapshot while retaining the resident instance. */
   handleRemoved(): void {
     this.removed = true
+    this.stopExternal()
+    if (this.options.external !== undefined) {
+      this.retireExternalSubmissions()
+      this.installWindow([], false)
+    }
     this.notifier.markDirty()
   }
 
@@ -598,6 +746,7 @@ export class Session implements SessionFace {
    * @returns when the Remote iterator has completed teardown.
    */
   async dispose(): Promise<void> {
+    this.stopExternal()
     this.stopObservingInbox()
     // Unsettled echoes retire as failed so their owners can restore or
     // release browser resources; admitted echoes keep their observed outcome.
@@ -618,6 +767,10 @@ export class Session implements SessionFace {
     this.openState = 'loading'
     this.openError = null
     this.notifier.markDirty()
+    if (this.options.external !== undefined) {
+      await this.openExternal(this.options.external)
+      return
+    }
     const events = new SessionEventStream(this.remote, this.sessionAddress(), {
       publish: (change) => {
         if (generation !== this.openGeneration || this.events !== events) return
@@ -641,6 +794,165 @@ export class Session implements SessionFace {
     } finally {
       if (generation === this.openGeneration) this.notifier.markDirty()
     }
+  }
+
+  private stopExternal(): void {
+    this.externalController?.abort()
+    clearTimeout(this.externalTimer)
+    this.externalTimer = undefined
+    this.externalController = undefined
+    this.externalPoll = undefined
+    this.externalPolling = false
+    this.externalPollQueued = false
+    this.externalUnsubscribeLive?.()
+    this.externalUnsubscribeLive = undefined
+    this.externalMessages = []
+    this.externalLive = { running: false, tailEntries: [] }
+    this.externalLocalSeqs.clear()
+    this.handleRunning(false)
+  }
+
+  private renderExternalWindow(): void {
+    const localSeqs = new Map<number, number>()
+    const matched = this.matchExternalSubmissions(this.externalMessages)
+    const committed = publishedEntries(this.externalMessages, matched, localSeqs)
+    const liveBaseTurn = Math.max(this.externalTail, this.externalMessages.at(-1)?.index ?? 0)
+    const live = this.externalLive.tailEntries.length === 0
+      ? []
+      : resequenceLiveEntries(this.externalLive.tailEntries, liveBaseTurn * EXTERNAL_TURN_SEQ_STRIDE, liveBaseTurn, localSeqs)
+    this.externalLocalSeqs = localSeqs
+    this.installWindow([...committed, ...live], this.hasMore)
+  }
+
+  private wakeExternalPoll(): void {
+    if (this.externalPoll === undefined) return
+    if (this.externalPolling) {
+      this.externalPollQueued = true
+      return
+    }
+    clearTimeout(this.externalTimer)
+    this.externalTimer = undefined
+    this.externalPoll()
+  }
+
+  private hasUnretiredExternalSubmission(): boolean {
+    return this.acceptedSubmissions.some((echo) => {
+      const settlement = this.submissionSettlements.get(echo.requestId)
+      return settlement !== undefined && !settlement.retiring
+    })
+  }
+
+  private matchExternalSubmissions(messages: readonly ExternalSessionMessage[]): Map<number, SessionRequestId> {
+    const matched = new Map<number, SessionRequestId>()
+    if (this.acceptedSubmissions.length === 0) return matched
+    const claimed = new Set<SessionRequestId>()
+    for (const message of messages) {
+      if (message.role !== 'user') continue
+      const text = message.text.trim()
+      const echo = this.acceptedSubmissions.find((candidate) => {
+        if (claimed.has(candidate.requestId)) return false
+        const settlement = this.submissionSettlements.get(candidate.requestId)
+        return settlement !== undefined && !settlement.retiring && candidate.text.trim() === text
+      })
+      if (echo === undefined) continue
+      claimed.add(echo.requestId)
+      matched.set(message.index, echo.requestId)
+    }
+    return matched
+  }
+
+  private retireExternalSubmissions(): void {
+    for (const requestId of [...this.submissionSettlements.keys()]) {
+      this.retireFailedSubmission(requestId)
+    }
+  }
+
+  private takeQueuedExternalPoll(): boolean {
+    if (!this.externalPollQueued) return false
+    this.externalPollQueued = false
+    return true
+  }
+
+  private async openExternal(source: ExternalSessionSource): Promise<void> {
+    const controller = new AbortController()
+    this.externalController = controller
+    const { signal } = controller
+    this.externalTail = 0
+    this.externalMessages = []
+    this.externalLive = { running: false, tailEntries: [] }
+    if (source.ensureExecutionSession !== undefined || source.executionSessionId !== undefined) {
+      this.projections.apply('modelSelection', { lastUsed: null, next: null }, SessionSeq(++this.externalModelSeq))
+    }
+    this.externalUnsubscribeLive = source.subscribeLive?.((live) => {
+      if (this.externalController !== controller) return
+      const wasRunning = this.externalLive.running
+      this.externalLive = live
+      if (live.modelSelection !== undefined) {
+        this.projections.apply('modelSelection', live.modelSelection, SessionSeq(++this.externalModelSeq))
+      }
+      this.handleRunning(live.running)
+      if (this.openState === 'open') this.renderExternalWindow()
+      if (wasRunning && !live.running) this.wakeExternalPoll()
+    })
+    const poll = async (initial: boolean): Promise<void> => {
+      if (this.externalController !== controller) return
+      this.externalPolling = true
+      this.externalPollQueued = false
+      try {
+        const page = await source.read(initial ? {} : { after: this.externalTail }, signal)
+        if (this.externalController !== controller) return
+        if (!page.ok) {
+          this.retireExternalSubmissions()
+          this.externalMessages = []
+          this.externalLive = { running: false, tailEntries: [] }
+          this.handleRunning(false)
+          this.installWindow([], false)
+          this.openState = 'error'
+          this.openError = page.error
+          this.notifier.markDirty()
+          return
+        }
+        const { messages, hasMore, tailIndex, removedIndexes } = page.value
+        if (initial) {
+          this.externalMessages = [...messages].sort((left, right) => left.index - right.index)
+          this.externalTail = tailIndex ?? this.externalMessages.at(-1)?.index ?? 0
+          this.hasMore = hasMore
+          this.openState = 'open'
+          this.renderExternalWindow()
+        } else {
+          const incoming = messages.filter(message => message.index > this.externalTail)
+          const upgrades = messages.filter(message =>
+            message.index <= this.externalTail && message.localEvents !== undefined && message.localEvents.length > 0)
+          const removed = removedIndexes !== undefined && removedIndexes.length > 0 ? removedIndexes : undefined
+          const nextTail = tailIndex ?? incoming.at(-1)?.index ?? this.externalTail
+          if (incoming.length > 0 || upgrades.length > 0 || removed !== undefined) {
+            const byIndex = new Map(this.externalMessages.map(message => [message.index, message]))
+            if (removed !== undefined) {
+              for (const index of removed) byIndex.delete(index)
+            }
+            for (const message of upgrades) byIndex.set(message.index, message)
+            for (const message of incoming) byIndex.set(message.index, message)
+            this.externalMessages = [...byIndex.values()].sort((left, right) => left.index - right.index)
+            this.externalTail = Math.max(this.externalTail, nextTail)
+            this.renderExternalWindow()
+          } else if (nextTail > this.externalTail) {
+            this.externalTail = nextTail
+          }
+          this.openState = 'open'
+          this.notifier.markDirty()
+        }
+      } finally {
+        if (this.externalController === controller) this.externalPolling = false
+      }
+      if (this.externalController !== controller) return
+      if (this.takeQueuedExternalPoll()) {
+        void poll(false)
+        return
+      }
+      this.externalTimer = setTimeout(() => { void poll(false) }, this.hasUnretiredExternalSubmission() ? 500 : 2500)
+    }
+    this.externalPoll = () => { void poll(false) }
+    await poll(true)
   }
 
   /** Apply one contiguous journal update already reconciled by the Remote stream. */

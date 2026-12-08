@@ -77,6 +77,8 @@ Desktop Host 通过 `/api/plugins/ai-capabilities` 协商 `protocol_version = 1`
 
 -----
 
+知识引用可选择共享库、共享文档、个人库和个人文档。人工引用选择器使用固定的只读 ERP 接口，不要求启用模型工具能力；模型检索与正文读取仍校验当前 ERP 权限和归属。个人结果及引用地址携带 `scope: personal`，打开正文时重新核对来源快照。显式选择库与文档时可按并集检索；未选择时使用获准默认范围。
+
 <a id="model-experience"></a>
 ## 模型体验
 

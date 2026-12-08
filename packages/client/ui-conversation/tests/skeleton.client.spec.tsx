@@ -611,7 +611,7 @@ describe('ConversationRoot resident composer', () => {
     expect(b.slotCalls).not.toContain('conversation.session.header.utilities')
     expect(b.headerFactory).not.toHaveBeenCalled()
     expect(b.slotCalls).not.toContain('conversation.session.header.actions')
-    expect(b.view.getByText('探索未至之境')).toBeTruthy()
+    expect(b.view.getByText(t('hero.headline'))).toBeTruthy()
     expect(b.view.getByText('预览版')).toBeTruthy()
     expect(b.view.queryByTestId('view-chat')).toBeNull()
     // The same machine-backed textarea is live in the hero, and the
@@ -645,7 +645,7 @@ describe('ConversationRoot resident composer', () => {
     expect(conversationPhase(failed, EMPTY_CONVERSATION_SNAPSHOT)).toBe('engaging')
     const b = mount(failed, undefined, undefined, { summaryBlank: true })
     expect(b.view.container.querySelector('[data-phase]')?.getAttribute('data-phase')).toBe('active')
-    expect(b.view.queryByText('探索未至之境')).toBeNull()
+    expect(b.view.queryByText(t('hero.headline'))).toBeNull()
   })
 
   it('settling phase: a summary that does not prove the session blank hides the composer while it opens', () => {
@@ -677,14 +677,14 @@ describe('ConversationRoot resident composer', () => {
     // blank the column for the history round-trip.
     const root = b.view.container.querySelector('[data-phase]')
     expect(root?.getAttribute('data-phase')).toBe('hero')
-    expect(b.view.getByText('探索未至之境')).toBeTruthy()
+    expect(b.view.getByText(t('hero.headline'))).toBeTruthy()
     expect(b.view.getByRole('textbox')).toBeTruthy()
   })
 
   it('same textarea DOM node survives the hero → active flip into the sticky scrollport', () => {
     const b = mount(sessionSnapshotOf({ blank: true }))
     const frame = b.view.getByTestId('hero-frame')
-    expect(b.frameOwner()).toEqual({ hero: true })
+    expect(b.frameOwner()).toEqual({ hero: true, sessionId: 's1' })
     const before = b.view.getByRole('textbox')
     act(() => { b.wiring.setDraft('kept across flip') })
     // First message landed: content exists, phase leaves blank. Composer
@@ -701,7 +701,7 @@ describe('ConversationRoot resident composer', () => {
     // The frame wraps the scroll body in every phase, so leaving the home does not remount it.
     expect(b.view.getByTestId('hero-frame')).toBe(frame)
     expect(frame.contains(after)).toBe(true)
-    expect(b.frameOwner()).toEqual({ hero: false })
+    expect(b.frameOwner()).toEqual({ hero: false, sessionId: 's1' })
     expect(b.view.getByTestId('view-chat')).toBeTruthy()
   })
 

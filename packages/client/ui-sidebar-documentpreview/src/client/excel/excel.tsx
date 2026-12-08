@@ -12,14 +12,26 @@ import css from './ExcelBody.module.css'
 type State = { data: Uint8Array<ArrayBuffer>; format: ExcelFormat } & ({ value: ExcelPreview } | { error: string })
 const scopedStyles = `@scope ([data-excel-preview]) { ${fortuneCss} }`
 
+export type ExcelPreviewProps = Pick<LoadedExcelBodyProps, 'format' | 'limits' | 't' | 'loading'> & {
+  readonly data: Uint8Array<ArrayBuffer> | undefined
+}
+
 /**
  * Display stored spreadsheet values and formats without editing or recalculation.
  * Keep the mounted workbook sized to its preview pane.
  * @param props - Complete workbook bytes, limits, and locale.
  * @returns An isolated spreadsheet surface with cancellable loading.
  */
-export function ExcelBody({ content, format, limits, t, loading }: LoadedExcelBodyProps): ReactNode {
-  const data = content.kind === 'bytes' ? content.data : undefined
+export function ExcelBody({ content, ...props }: LoadedExcelBodyProps): ReactNode {
+  return <ExcelPreview {...props} data={content.kind === 'bytes' ? content.data : undefined} />
+}
+
+/**
+ * Display an authorized spreadsheet snapshot outside a Session document tab.
+ * @param props - Complete workbook bytes, parser limits, and locale.
+ * @returns An isolated spreadsheet surface with cancellable loading.
+ */
+export function ExcelPreview({ data, format, limits, t, loading }: ExcelPreviewProps): ReactNode {
   const [state, setState] = useState<State>()
   const [attempt, setAttempt] = useState(0)
   const workbookRef = useRef<HTMLDivElement>(null)

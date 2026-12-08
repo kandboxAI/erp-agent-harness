@@ -59,6 +59,14 @@ export function createElectronBuilderConfig(
   const erpDist = erp?.dist
   const erpApiUrl = erp?.apiUrl
   const erpMode = erp !== undefined
+  const erpPreviewStorageOrigins = (env.ERP_PREVIEW_STORAGE_ORIGINS ?? '').split(',')
+    .map(origin => origin.trim()).filter(Boolean).map((origin) => {
+      const url = new URL(origin)
+      if (url.protocol !== 'https:' || url.username || url.password || url.pathname !== '/' || url.search || url.hash) {
+        throw new Error('ERP_PREVIEW_STORAGE_ORIGINS requires HTTPS origins without paths or credentials')
+      }
+      return url.origin
+    }).join(',')
   const productName = branding?.product_name ?? 'DeepSeek Harness'
   const targetPlatform = env.DSH_DESKTOP_TARGET_PLATFORM
   const resolvedPlatform = targetPlatform ?? hostPlatform
@@ -126,6 +134,7 @@ export function createElectronBuilderConfig(
       dshDesktopAppId: appId,
       ...(branding === undefined ? {} : { dshDesktopProductName: productName }),
       ...(erpMode ? { erpApiUrl: erpApiUrl } : {}),
+      ...(erpMode && erpPreviewStorageOrigins ? { erpPreviewStorageOrigins } : {}),
       ...(erpMode && unsigned ? { erpLocalTest: true } : {}),
       dshDesktopUpdateChannel: update?.channel ?? 'nightly',
       ...(policy === undefined ? {} : { dshMandatoryUpdatePolicy: policy }),

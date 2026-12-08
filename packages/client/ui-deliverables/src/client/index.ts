@@ -34,6 +34,7 @@ import {
 } from './turn-deliverables.ts'
 
 export type { PresentedOpenOutcome, PresentedOpenFailure } from './present-open.ts'
+export type { DeliverablesTurnData, PresentedPath } from './turn-deliverables.ts'
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface LocaleNamespaceMap {
@@ -61,6 +62,12 @@ export function apply(ctx: ClientContext): void {
   })
   ctx.uiConversation.events.register(deliverablesDefinition)
   ctx.effect(() => ctx.locale.register(NS, { zh, en, ja, es, fr, de, ru, pt }), 'ui-deliverables: dictionaries')
+  type ExternalDeliverablesSessions = {
+    resolveExternalEventCoordinates?: DeliverablesInjected['resolveCoordinates']
+    externalExecutionSessionId?: DeliverablesInjected['resolveExecutionSession']
+  }
+  const sessionsOf = (): ExternalDeliverablesSessions | undefined =>
+    (ctx as { get(name: string): unknown }).get('sessions') as ExternalDeliverablesSessions | undefined
   ctx.slots.inject(
     'conversation.chat.turnTail',
     () => ctx.slots.register({
@@ -79,6 +86,8 @@ export function apply(ctx: ClientContext): void {
         openChangesReview: (coordinates, index) => {
           ctx.sidebarRight.openResource(changesReviewAddress(coordinates), { params: { index } })
         },
+        resolveCoordinates: (sessionId, seq) => sessionsOf()?.resolveExternalEventCoordinates?.(sessionId, seq),
+        resolveExecutionSession: sessionId => sessionsOf()?.externalExecutionSessionId?.(sessionId),
       }),
     }, DeliverablesTail),
   )

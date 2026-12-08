@@ -239,6 +239,25 @@ export class SessionInputShell implements SessionInput {
   }
 
   /**
+   * Append structured reference chips without overwriting the draft, skipping already present refs.
+   * @param references - validated reference chips in display order.
+   * @returns whether the editable draft accepted the references.
+   */
+  insertReferences(references: readonly ReferenceInsert[]): boolean {
+    if (this.disposed || frozen(this.snapshot.phase)) return false
+    if (references.length === 0) return true
+    const existing = new Set(this.snapshot.occurrences.map(item => item.ref))
+    const fresh = references.filter(item => !existing.has(item.ref))
+    if (fresh.length === 0) {
+      this.focus()
+      return true
+    }
+    const inserted = this.draftEditor.insertFileReferences(fresh)
+    if (inserted) this.focus()
+    return inserted
+  }
+
+  /**
    * Reconnect optional catalog notifications and resume a pending command
    * chip restore without waiting for another edit.
    */

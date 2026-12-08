@@ -184,6 +184,8 @@ export interface InputTarget {
 export interface SessionInput extends InputTarget {
   /** Insert selected transcript text as an atomic quote. @param text - nonblank selection. @returns whether editing accepted it. */
   insertQuote(text: string): boolean
+  /** Append structured reference chips at the active selection or end of draft, skipping duplicate refs. */
+  insertReferences(references: readonly ReferenceInsert[]): boolean
 
   /** Replace the whole draft with plain text, removing inline reference chips. */
   setDraft(text: string): void

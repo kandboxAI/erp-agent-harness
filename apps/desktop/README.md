@@ -67,6 +67,8 @@ Desktop microphone access is restricted to audio requests from the primary `dsh-
 
 Press F12 (Fn+F12 on media-key keyboards), Command+Option+I on macOS, or Ctrl+Shift+I on Windows to toggle DevTools for the focused application page, including in packaged builds. The application menu shows a localized “Developer tools” command in a separate group before Hide and Quit (before Exit on Windows). Windows exposes it in the titlebar application popup; its hidden native application menu registers the shortcuts. macOS and Linux keep a hidden F12 shortcut alias in their application menus. Update overlays and packaged embedded browser guests disable DevTools.
 
+For ERP knowledge-file previews, set `ERP_PREVIEW_STORAGE_ORIGINS` in the packaging environment to a comma-separated list of HTTPS origins, such as `https://files.example.com`. ERP builds embed this public allowlist in the installer; a launch-time value overrides it. Credentials, paths, queries and fragments are rejected. With no allowlist, only the configured ERP origin is eligible. The Host downloads authorized signed URLs for document conversion without forwarding ERP bearer tokens to storage.
+
 <a id="terminal-command"></a>
 
 ## Terminal command

@@ -87,6 +87,7 @@ type SessionListMutation =
 
 /** Instance cluster + frame entry + the session list. */
 export class SessionManager {
+  readonly externalSources = new Map<SessionId, import('../contract/sessions.ts').ExternalSessionSource>()
   private readonly sessions = new Map<SessionId, Session>()
   /** In-flight Session disposals remain here after instances leave `sessions`, so manager disposal can await quiescence. */
   private readonly sessionDisposals = new Set<Promise<void>>()
@@ -142,6 +143,7 @@ export class SessionManager {
     const address = typeof target === 'string' ? this.subagentAddress(id) : target
     if (typeof target === 'string'
       && !this.sessions.has(id)
+      && !this.externalSources.has(id)
       && !this.summaries.some(summary => summary.sessionId === id)
       && address === undefined) {
       throw new Error(`sessions.retain: unknown session ${id}`)
@@ -251,6 +253,8 @@ export class SessionManager {
       if (summary !== undefined) {
         session.handleBlank(this.effectiveBlank(summary))
         session.handleRunning(summary.running)
+      } else if (this.externalSources.has(sessionId)) {
+        session.handleBlank(false)
       } else {
         const address = this.addresses.get(sessionId)
         const child = address === undefined ? undefined : this.projectionStores.get(address.parentSessionId)?.values().subagentCatalog
@@ -271,7 +275,9 @@ export class SessionManager {
 
   private createSession(sessionId: SessionId): Session {
     const address = this.addresses.get(sessionId)
+    const external = this.externalSources.get(sessionId)
     return new Session(sessionId, this.remote, {
+      ...(external === undefined ? {} : { external }),
       ...(address === undefined ? {} : { address }),
       // The sender's local first-send flip mirrors into the list row so the
       // session surfaces (lists filter on blank) before any host frame lands.
@@ -735,7 +741,10 @@ export class SessionManager {
    * Opened Session follow streams resume independently through API Gateway.
    */
   handleConnected(): void {
-    for (const store of this.projectionStores.values()) store.clear()
+    for (const [id, store] of this.projectionStores) {
+      if (this.externalSources.has(id)) continue
+      store.clear()
+    }
     this.listMutations = null
     this.listInflight = null
     void this.refreshList()

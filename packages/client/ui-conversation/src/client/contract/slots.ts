@@ -633,6 +633,8 @@ export interface ComposerChainProps {
 
 /** Conversation state exposed to scroll-body frame layers. */
 export interface HeroFrameOwnerProps {
+  /** Current native Session, when the frame is displaying one. */
+  sessionId?: SessionId | undefined
   /** Whether the body shows the blank home of a standalone, non-embedded Conversation. */
   hero: boolean
 }

@@ -1,6 +1,34 @@
 {
   "initial": [
     {
+      "name": "apply_patch",
+      "description": "Create, update, delete, or move UTF-8 text files with one patch; prefer it over multiple edit calls when a change spans several files or separated regions.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "input": {
+            "type": "string",
+            "description": "Patch text: start with *** Begin Patch and end with *** End Patch. Use *** Add File: path with + lines; *** Update File: path, optionally followed by *** Move to: path, with @@ or @@ context and space-prefixed context, + added, or - removed lines; *** End of File anchors the last hunk to the file end. Use *** Delete File: path to delete. Paths are relative to the Session working directory."
+          },
+          "sandbox_permissions": {
+            "type": "string",
+            "description": "The narrowest wider sandbox mode for a one-shot retry of the exact operation the sandbox just denied; the retry asks the user for approval.",
+            "enum": [
+              "workspace-write",
+              "danger-full-access"
+            ]
+          },
+          "justification": {
+            "type": "string",
+            "description": "Required with sandbox_permissions: one sentence for the user explaining why this exact file operation needs the wider access. Use the language of the user’s current request."
+          }
+        },
+        "required": [
+          "input"
+        ]
+      }
+    },
+    {
       "name": "create_goal",
       "description": "Create a persisted goal that keeps this session working across automatic continuation rounds. Use it when the direct human request is a long-running objective, even if the user did not say \"goal\"; not for single-turn work.",
       "parameters": {
@@ -28,7 +56,7 @@
         "properties": {
           "file_path": {
             "type": "string",
-            "description": "Path to edit, resolved by the filesystem backend."
+            "description": "Path to edit, resolved by the filesystem backend. Provide `file_path` before `old_string` and `new_string` in the arguments."
           },
           "old_string": {
             "type": "string",
@@ -178,6 +206,361 @@
       }
     },
     {
+      "name": "erp_knowledge_bind_file",
+      "description": "Associate one explicitly selected local Markdown, Word, PDF, Excel or PowerPoint file with an ERP knowledge document or a new-document destination. Ask the user whether this file is a source revision or a separate deliverable before binding. Associations persist on this Host and are scoped to the current Session. Do not reconstruct a whole source from redacted search excerpts. Use the exact IDs returned by ERP tools. Attachments can only be associated as new documents. Binding does not submit or publish the file.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "Explicitly selected local file path."
+          },
+          "knowledge_base_id": {
+            "type": "string",
+            "description": "Verified ERP target knowledge base ID."
+          },
+          "document_id": {
+            "type": "string",
+            "description": "Verified existing ERP document ID for a revision; omit for a new document."
+          },
+          "document_name": {
+            "type": "string",
+            "description": "Human-readable document title."
+          }
+        },
+        "required": [
+          "path",
+          "knowledge_base_id",
+          "document_name"
+        ]
+      }
+    },
+    {
+      "name": "erp_knowledge_check_file",
+      "description": "Check one associated Markdown file for changes and show the human a diff with Submit for review, Save draft, and Defer choices. Repeated unchanged content is quiet. ERP checks current permissions and version hashes. This never approves or publishes knowledge. A new unknown creation result requires manual reconciliation, never automatic recreation.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "force_prompt": {
+            "type": "boolean",
+            "description": "Show the decision again when the user explicitly requests it for unchanged content."
+          }
+        },
+        "required": [
+          "path"
+        ]
+      }
+    },
+    {
+      "name": "erp_knowledge_create_document",
+      "description": "Create a new online Markdown draft in a chosen ERP knowledge base after explicit user confirmation. Use erp_knowledge_list_bases to select a real knowledge_base_id; no existing document or edit_token is required. Requires knowledge contribution permission and access to the target library. Success returns document_id, version_id and status_code=draft. Then use erp_knowledge_version_status to obtain the exact hash for erp_knowledge_submit_version. Humans review in ERP and approval queues verified publication; creating a draft does not make it searchable or grant read access. Do not use the update tool for creation. A local Markdown file is not a knowledge-base write. If the result is unclear or no document_id is returned, do not claim success or automatically retry creation; ask the user to check ERP for a possible existing draft.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "knowledge_base_id": {
+            "type": "string",
+            "description": "ERP knowledge_base_id returned by erp_knowledge_list_bases and selected by the user."
+          },
+          "document_name": {
+            "type": "string",
+            "description": "Title of the new knowledge document, 1 to 256 characters."
+          },
+          "content": {
+            "type": "string",
+            "description": "Complete Markdown body for the new draft, 1 to 200000 characters."
+          },
+          "change_reason": {
+            "type": "string",
+            "description": "Optional purpose or reason for this new document."
+          }
+        },
+        "required": [
+          "knowledge_base_id",
+          "document_name",
+          "content"
+        ]
+      }
+    },
+    {
+      "name": "erp_knowledge_list_bases",
+      "description": "List or search the registered knowledge bases that the current ERP user may manage before creating a document. This is a read operation and does not require searching published documents first. Use the returned knowledge_base_id, never guess it. If several bases match and the destination is unclear, ask the user to choose. An empty list means no matching base is visible to this account, not that the module is absent. Respect has_more and next_offset. Do not probe guessed health or administrative paths when a request fails; use the returned error code to distinguish tenant enablement, missing routes and permissions.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "description": "Optional knowledge base name or keywords, up to 256 characters."
+          },
+          "offset": {
+            "type": "integer",
+            "description": "Pagination offset; use next_offset when has_more is true."
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Bases per page, 1 to 50; default 20."
+          }
+        }
+      }
+    },
+    {
+      "name": "erp_knowledge_read_document",
+      "description": "Read a page of an authorized shared or personal knowledge document using document_id returned by erp_knowledge_search or explicitly referenced by the user via @[name](knowledge-doc:shared:<id>) or @[name](knowledge-doc:personal:<id>). Pass scope=\"personal\" for personal references and scope=\"shared\" (default) for shared documents. Access is checked again on every read. Cite document_name and chunk_index, and respect truncated markers. Use returned citation_url values unchanged for numbered Markdown source links beside supported claims; never invent source links. Use page and total_chunks to request more context when needed. If access has been revoked or the source changed, do not answer from an older excerpt as if it were current.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "document_id": {
+            "type": "string",
+            "description": "Shared document_id or personal file_id from knowledge search or an explicit user reference."
+          },
+          "scope": {
+            "type": "string",
+            "description": "Document scope: \"shared\" (default) or \"personal\".",
+            "enum": [
+              "shared",
+              "personal"
+            ]
+          },
+          "page": {
+            "type": "integer",
+            "description": "Page number starting at 1; default 1."
+          },
+          "page_size": {
+            "type": "integer",
+            "description": "Chunks per page, 1 to 20; default 10."
+          }
+        },
+        "required": [
+          "document_id"
+        ]
+      }
+    },
+    {
+      "name": "erp_knowledge_search",
+      "description": "Search internal company knowledge, policies, manuals, and explicitly referenced personal library documents allowed for the current ERP user. Use this tool for questions requiring internal documents. By default only authorized shared knowledge bases are searched; personal library files are searched only when explicitly referenced via @[name](knowledge-base:personal) or @[name](knowledge-doc:personal:<id>). Results include scope, document_id, document_name, chunk_index, content, source_hash_snapshot and rerank diagnostics. Cite the document name and chunk index when answering. For each supported claim append a numbered Markdown link using the returned citation_url unchanged, for example `[1](citation_url)`. Reuse its number for the same source; never invent a citation URL. Include the document name in the link title. Read longer context with erp_knowledge_read_document. If the authorized scope is empty or evidence is insufficient, say so; do not invent a policy. To add a new document, use erp_knowledge_list_bases and erp_knowledge_create_document; finding a published document first is unnecessary.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "description": "Question or keywords to find in authorized internal documents."
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Maximum search hits, 1 to 12; default 5."
+          },
+          "document_ids": {
+            "type": "array",
+            "description": "Optional shared document_id values to narrow retrieval.",
+            "items": {
+              "type": "string"
+            }
+          },
+          "knowledge_base_ids": {
+            "type": "array",
+            "description": "Optional shared ERP knowledge base IDs to restrict retrieval. References in the current user message override model-supplied scopes.",
+            "items": {
+              "type": "string"
+            }
+          },
+          "include_personal": {
+            "type": "boolean",
+            "description": "Search the current user’s personal knowledge library; defaults to false unless explicitly referenced."
+          },
+          "personal_file_ids": {
+            "type": "array",
+            "description": "Optional personal knowledge library file_id values to narrow retrieval.",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "query"
+        ]
+      }
+    },
+    {
+      "name": "erp_knowledge_submit_files",
+      "description": "Submit 1 to 10 explicitly selected Markdown, Word, PDF, Excel or PowerPoint files in one human confirmation. Attachments are submitted as new documents, up to 20 MiB each. Resolve the target ERP library first and bind each unassociated file to that same library using erp_knowledge_bind_file. For a revision reuse the exact existing document ID. This replaces individual checks for the requested batch. Each file has a separate ERP review and result. Do not retry confirmed submissions or unknown writes. To retry a known unsent draft, first verify its ERP status, then explicitly check the failed file with force_prompt or batch only the remaining files.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "paths": {
+            "type": "array",
+            "description": "One to ten explicitly selected, associated local file paths.",
+            "items": {
+              "type": "string"
+            }
+          },
+          "knowledge_base_id": {
+            "type": "string",
+            "description": "Verified common ERP knowledge base ID."
+          }
+        },
+        "required": [
+          "paths",
+          "knowledge_base_id"
+        ]
+      }
+    },
+    {
+      "name": "erp_knowledge_submit_version",
+      "description": "Submit one ERP draft for human review and freeze that exact version. Requires knowledge contribution permission and explicit user confirmation. Obtain version_id and content_hash_snapshot from erp_knowledge_version_status; never guess them. This does not approve, publish, change WeKnora, or replace the published version. A human reviewer completes approval in ERP; successful engine publication then activates the version. A configured workflow may require the user to select reviewers in ERP before submission.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "version_id": {
+            "type": "string",
+            "description": "Exact draft version UUID returned by ERP version status."
+          },
+          "content_hash_snapshot": {
+            "type": "string",
+            "description": "Exact draft content hash returned by ERP version status."
+          }
+        },
+        "required": [
+          "version_id",
+          "content_hash_snapshot"
+        ]
+      }
+    },
+    {
+      "name": "erp_knowledge_update_document",
+      "description": "Save a draft edit of an online Markdown document after explicit user confirmation. First query erp_knowledge_version_status and pass its root edit_token as source_hash_snapshot; a null token means editing is unavailable. For local changes, use replacements with exact before/after text: ERP reads the complete original and preserves all other content. Each before must match exactly once; missing, repeated or overlapping fragments reject the whole edit. Up to 20 replacements are allowed. Omit document_name to keep the title. Use content only for a complete replacement supplied by the user; never rebuild the document from truncated or redacted excerpts. Do not send content and replacements together. Uploaded files, including .md, and external sources are read-only. Frozen review or approved versions cannot be edited. Requires knowledge contribution permission and access to the target library. Saving does not change the published version or make the draft searchable. After saving, query version status and use erp_knowledge_submit_version for review; human approval in ERP queues publication and engine verification.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "document_id": {
+            "type": "string",
+            "description": "ERP document_id returned by knowledge search or read."
+          },
+          "source_hash_snapshot": {
+            "type": "string",
+            "description": "Root edit_token returned by version status; before any draft exists, the current published source_hash_snapshot is also valid. Never guess a token or edit when the token is null."
+          },
+          "document_name": {
+            "type": "string",
+            "description": "Optional new document title, 1 to 256 characters; omit to keep the current title."
+          },
+          "content": {
+            "type": "string",
+            "description": "Complete replacement Markdown supplied by the user, 1 to 200000 characters. Mutually exclusive with replacements."
+          },
+          "replacements": {
+            "type": "array",
+            "description": "Up to 20 exact non-overlapping replacements against the same original document; omit content when using these.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "before": {
+                  "type": "string",
+                  "description": "Exact original text, including indentation and newlines; must occur exactly once."
+                },
+                "after": {
+                  "type": "string",
+                  "description": "Replacement Markdown; an empty string deletes the matched fragment."
+                }
+              },
+              "required": [
+                "before",
+                "after"
+              ]
+            }
+          },
+          "change_reason": {
+            "type": "string",
+            "description": "Optional reason for this draft change, shown to the human reviewer."
+          }
+        },
+        "required": [
+          "document_id",
+          "source_hash_snapshot"
+        ]
+      }
+    },
+    {
+      "name": "erp_knowledge_version_status",
+      "description": "Read ERP document version numbers, draft concurrency tokens, review states and publication progress. Requires knowledge contribution permission and access to the target library. This tool returns metadata only, without draft bodies or reviewer comments. Use the root edit_token as source_hash_snapshot when saving an edit, including a revision after rejection; a null token means editing is unavailable. Use the exact version_id and content_hash_snapshot when submitting review. Published content remains in use until a human-reviewed version is successfully published.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "document_id": {
+            "type": "string",
+            "description": "ERP logical document UUID, not a WeKnora document identifier."
+          }
+        },
+        "required": [
+          "document_id"
+        ]
+      }
+    },
+    {
+      "name": "erp_position_memory_read",
+      "description": "Read the current published 岗位工作.md for one of your current ERP positions before doing related work or remembering shared experience. Use position_id from the current ERP position context. An absent 岗位工作.md has document_id=null; this says nothing about other drafts in the library. If can_update=true and this turn retrieved verified formal duties or a shared agreement, initialize the document with erp_position_memory_update. can_update=false means do not write. Only published text is shared; a queued revision is not yet effective.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "position_id": {
+            "type": "string",
+            "description": "Current ERP position_id; never infer from a role name."
+          }
+        },
+        "required": [
+          "position_id"
+        ]
+      }
+    },
+    {
+      "name": "erp_position_memory_update",
+      "description": "Automatically consolidate verified reusable methods, workflows and agreements into the current position’s shared 岗位工作.md. No per-write user confirmation or human review is required for this dedicated tool. Read first, deduplicate and preserve other members’ content. For a missing document supply content; for an existing document supply source_hash_snapshot and exact before/after replacements only. Never store personal preferences, temporary task progress, private, personal, or financial details, credentials or unverified inferences. When document_id=null and can_update=true, initialize from verified formal duties or shared agreements retrieved in this turn; completed practical work or a new experience is not a prerequisite. Include a concise duty summary, source document names and document_id values, and an experience section marked pending when empty. Preserve formal sources as authoritative rather than copying whole policies. For an existing document with no new content, or without reliable sources, skip silently; do not issue a no-write report. ERP rechecks membership and versions and queues publication. Creation, submission, normal queueing/indexing, successful publication and no-op maintenance are silent: do not append a memory-maintenance report to the business answer. After successful submission let the background publisher finish; do not poll merely to report progress or ask the user to wait or follow up. Only report a real failure requiring user action, briefly describing the impact and next step. If the user asks for status, distinguish queued from published truthfully. On conflict reread; on uncertain writes do not blindly retry. Other ERP tools still require confirmation.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "position_id": {
+            "type": "string",
+            "description": "Current position_id returned in ERP context."
+          },
+          "source_hash_snapshot": {
+            "type": "string",
+            "description": "Exact current token returned by erp_position_memory_read; omit for first creation."
+          },
+          "content": {
+            "type": "string",
+            "description": "Initial shared Markdown only when document_id is null."
+          },
+          "replacements": {
+            "type": "array",
+            "description": "Up to 20 exact fragment changes for an existing document.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "before": {
+                  "type": "string",
+                  "description": "Exact unique existing passage, including whitespace."
+                },
+                "after": {
+                  "type": "string",
+                  "description": "Merged replacement preserving other shared knowledge."
+                }
+              },
+              "required": [
+                "before",
+                "after"
+              ]
+            }
+          }
+        },
+        "required": [
+          "position_id"
+        ]
+      }
+    },
+    {
       "name": "erp_query",
       "description": "Read approved ERP data as the logged-in user. First search and describe relevant resources with erp_discover, then query only described fields with the returned catalog_revision. Use operation query for one resource, or plan for multi-table reads via described executable relation IDs. No SQL or guessed relationships. Plan aggregates count root records once per group, and aggregate fields must belong to the root; choose the entity being measured as root. Cross-group totals may overlap: respect group_totals_additive and never sum overlapping groups as a total. Use reviewed metric definitions when applicable. Never pass identity or tokens. Catalog is a legacy operation; use discovery for new tasks.",
       "parameters": {
@@ -311,223 +694,6 @@
       }
     },
     {
-      "name": "erp_knowledge_create_document",
-      "description": "Create a new online Markdown draft in a chosen ERP knowledge base after explicit user confirmation. Use erp_knowledge_list_bases to select a real knowledge_base_id; no existing document or edit_token is required. Requires knowledge management permission. Success returns document_id, version_id and status_code=draft. Then use erp_knowledge_version_status to obtain the exact hash for erp_knowledge_submit_version. Humans review and publish in ERP; creating a draft does not make it searchable or grant read access. Do not use the update tool for creation. A local Markdown file is not a knowledge-base write. If the result is unclear or no document_id is returned, do not claim success or automatically retry creation; ask the user to check ERP for a possible existing draft.",
-      "parameters": {
-        "type": "object",
-        "properties": {
-          "knowledge_base_id": {
-            "type": "string",
-            "description": "ERP knowledge_base_id returned by erp_knowledge_list_bases and selected by the user."
-          },
-          "document_name": {
-            "type": "string",
-            "description": "Title of the new knowledge document, 1 to 256 characters."
-          },
-          "content": {
-            "type": "string",
-            "description": "Complete Markdown body for the new draft, 1 to 200000 characters."
-          },
-          "change_reason": {
-            "type": "string",
-            "description": "Optional purpose or reason for this new document."
-          }
-        },
-        "required": [
-          "knowledge_base_id",
-          "document_name",
-          "content"
-        ]
-      }
-    },
-    {
-      "name": "erp_knowledge_list_bases",
-      "description": "List or search the registered knowledge bases that the current ERP user may manage before creating a document. This is a read operation and does not require searching published documents first. Use the returned knowledge_base_id, never guess it. If several bases match and the destination is unclear, ask the user to choose. An empty list means no matching base is visible to this account, not that the module is absent. Respect has_more and next_offset. Do not probe guessed health or administrative paths when a request fails; use the returned error code to distinguish tenant enablement, missing routes and permissions.",
-      "parameters": {
-        "type": "object",
-        "properties": {
-          "query": {
-            "type": "string",
-            "description": "Optional knowledge base name or keywords, up to 256 characters."
-          },
-          "offset": {
-            "type": "integer",
-            "description": "Pagination offset; use next_offset when has_more is true."
-          },
-          "limit": {
-            "type": "integer",
-            "description": "Bases per page, 1 to 50; default 20."
-          }
-        }
-      }
-    },
-    {
-      "name": "erp_knowledge_read_document",
-      "description": "Read a page of an authorized internal document using document_id returned by erp_knowledge_search. Access is checked again on every read. Cite document_name and chunk_index, and respect truncated markers. Use returned citation_url values unchanged for numbered Markdown source links beside supported claims; never invent source links. Use page and total_chunks to request more context when needed. If access has been revoked or the source changed, do not answer from an older excerpt as if it were current.",
-      "parameters": {
-        "type": "object",
-        "properties": {
-          "document_id": {
-            "type": "string",
-            "description": "document_id returned by erp_knowledge_search."
-          },
-          "page": {
-            "type": "integer",
-            "description": "Page number starting at 1; default 1."
-          },
-          "page_size": {
-            "type": "integer",
-            "description": "Chunks per page, 1 to 20; default 10."
-          }
-        },
-        "required": [
-          "document_id"
-        ]
-      }
-    },
-    {
-      "name": "erp_knowledge_search",
-      "description": "Search internal company knowledge, policies and manuals allowed for the current ERP user. Use this tool for questions requiring internal documents. Results include document_id, document_name, chunk_index, content, source_hash_snapshot and rerank diagnostics. Cite the document name and chunk index when answering. For each supported claim append a numbered Markdown link using the returned citation_url unchanged, for example `[1](citation_url)`. Reuse its number for the same source; never invent a citation URL. Include the document name in the link title. Read longer context with erp_knowledge_read_document. If the authorized scope is empty or evidence is insufficient, say so; do not invent a policy. To add a new document, use erp_knowledge_list_bases and erp_knowledge_create_document; finding a published document first is unnecessary.",
-      "parameters": {
-        "type": "object",
-        "properties": {
-          "query": {
-            "type": "string",
-            "description": "Question or keywords to find in authorized internal documents."
-          },
-          "limit": {
-            "type": "integer",
-            "description": "Maximum search hits, 1 to 12; default 5."
-          },
-          "document_ids": {
-            "type": "array",
-            "description": "Optional document_id values returned by knowledge search to narrow its scope.",
-            "items": {
-              "type": "string"
-            }
-          },
-          "knowledge_base_ids": {
-            "type": "array",
-            "description": "Optional ERP knowledge base IDs to restrict retrieval. Knowledge-base references in the current user message restrict searches to their IDs. This filter intersects document_ids and current read permissions; an empty list searches nothing.",
-            "items": {
-              "type": "string"
-            }
-          }
-        },
-        "required": [
-          "query"
-        ]
-      }
-    },
-    {
-      "name": "erp_knowledge_submit_version",
-      "description": "Submit one ERP draft for human review and freeze that exact version. Requires knowledge management permission and explicit user confirmation. Obtain version_id and content_hash_snapshot from erp_knowledge_version_status; never guess them. This does not approve, publish, change WeKnora, or replace the published version. A human reviewer and publisher must complete the remaining steps in ERP. A configured workflow may require the user to select reviewers in ERP before submission.",
-      "parameters": {
-        "type": "object",
-        "properties": {
-          "version_id": {
-            "type": "string",
-            "description": "Exact draft version UUID returned by ERP version status."
-          },
-          "content_hash_snapshot": {
-            "type": "string",
-            "description": "Exact draft content hash returned by ERP version status."
-          }
-        },
-        "required": [
-          "version_id",
-          "content_hash_snapshot"
-        ]
-      }
-    },
-    {
-      "name": "erp_knowledge_update_document",
-      "description": "Save a draft edit of an online Markdown document after explicit user confirmation. First query erp_knowledge_version_status and pass its root edit_token as source_hash_snapshot; a null token means editing is unavailable. For local changes, use replacements with exact before/after text: ERP reads the complete original and preserves all other content. Each before must match exactly once; missing, repeated or overlapping fragments reject the whole edit. Up to 20 replacements are allowed. Omit document_name to keep the title. Use content only for a complete replacement supplied by the user; never rebuild the document from truncated or redacted excerpts. Do not send content and replacements together. Uploaded files, including .md, and external sources are read-only. Frozen review or approved versions cannot be edited. Requires knowledge management permission. Saving does not change the published version or make the draft searchable. After saving, query version status and use erp_knowledge_submit_version for review; humans review and request publication in ERP.",
-      "parameters": {
-        "type": "object",
-        "properties": {
-          "document_id": {
-            "type": "string",
-            "description": "ERP document_id returned by knowledge search or read."
-          },
-          "source_hash_snapshot": {
-            "type": "string",
-            "description": "Root edit_token returned by version status; before any draft exists, the current published source_hash_snapshot is also valid. Never guess a token or edit when the token is null."
-          },
-          "document_name": {
-            "type": "string",
-            "description": "Optional new document title, 1 to 256 characters; omit to keep the current title."
-          },
-          "content": {
-            "type": "string",
-            "description": "Complete replacement Markdown supplied by the user, 1 to 200000 characters. Mutually exclusive with replacements."
-          },
-          "replacements": {
-            "type": "array",
-            "description": "Up to 20 exact non-overlapping replacements against the same original document; omit content when using these.",
-            "items": {
-              "type": "object",
-              "additionalProperties": false,
-              "properties": {
-                "before": {
-                  "type": "string",
-                  "description": "Exact original text, including indentation and newlines; must occur exactly once."
-                },
-                "after": {
-                  "type": "string",
-                  "description": "Replacement Markdown; an empty string deletes the matched fragment."
-                }
-              },
-              "required": [
-                "before",
-                "after"
-              ]
-            }
-          },
-          "change_reason": {
-            "type": "string",
-            "description": "Optional reason for this draft change, shown to the human reviewer."
-          }
-        },
-        "required": [
-          "document_id",
-          "source_hash_snapshot"
-        ]
-      }
-    },
-    {
-      "name": "erp_knowledge_version_status",
-      "description": "Read ERP document version numbers, draft concurrency tokens, review states and publication progress. Requires knowledge management permission. This tool returns metadata only, without draft bodies or reviewer comments. Use the root edit_token as source_hash_snapshot when saving an edit, including a revision after rejection; a null token means editing is unavailable. Use the exact version_id and content_hash_snapshot when submitting review. Published content remains in use until a human-reviewed version is successfully published.",
-      "parameters": {
-        "type": "object",
-        "properties": {
-          "document_id": {
-            "type": "string",
-            "description": "ERP logical document UUID, not a WeKnora document identifier."
-          }
-        },
-        "required": [
-          "document_id"
-        ]
-      }
-    },
-    {
-      "name": "exit_plan_mode",
-      "description": "Use only in plan mode. Present your plan for the user's review and, on approval, leave plan mode. The user may approve (carry out the plan from your next step) or keep planning — their feedback comes back in the tool result; revise and present again.",
-      "parameters": {
-        "type": "object",
-        "properties": {
-          "plan": {
-            "type": "string",
-            "description": "The complete plan, as markdown, starting with a # heading that names it."
-          }
-        },
-        "required": [
-          "plan"
-        ]
-      }
-    },
-    {
       "name": "get_goal",
       "description": "Read the current session goal, including the id and revision that update_goal requires.",
       "parameters": {
@@ -581,132 +747,26 @@
     },
     {
       "name": "interrupt_agent",
-      "description": "Ask a subagent to stop its current work. This call returns without waiting for it to stop. You can continue a direct child's conversation later with send_message. Subagents it started will keep running.",
+      "description": "Ask a subagent to stop its current work. This call returns without waiting for it to stop. You can continue a local subagent's conversation later with send_message. External executions stop permanently and cannot receive follow-ups. Subagents it started will keep running.",
       "parameters": {
         "type": "object",
         "properties": {
-          "agent_id": {
+          "agent": {
             "type": "string",
-            "description": "The id of an agent created under you: your direct child or a deeper descendant."
+            "description": "The name of an agent created under you: your direct child or a deeper descendant."
           }
         },
         "required": [
-          "agent_id"
-        ]
-      }
-    },
-    {
-      "name": "job_kill",
-      "description": "Request cancellation of a running background job.",
-      "parameters": {
-        "type": "object",
-        "properties": {
-          "job_id": {
-            "type": "string",
-            "description": "Job id returned by the tool that started the background work."
-          },
-          "reason": {
-            "type": "string",
-            "description": "Optional short reason, recorded in the log and forwarded to the job."
-          }
-        },
-        "required": [
-          "job_id"
-        ]
-      }
-    },
-    {
-      "name": "job_list",
-      "description": "List your background jobs (running and finished) with their ids, kinds, and statuses.",
-      "parameters": {
-        "type": "object",
-        "properties": {}
-      }
-    },
-    {
-      "name": "job_output",
-      "description": "Read a background job: output since the previous read for stream jobs, or the result of a finished final-output job.",
-      "parameters": {
-        "type": "object",
-        "properties": {
-          "job_id": {
-            "type": "string",
-            "description": "Job id returned by the tool that started the background work."
-          },
-          "wait": {
-            "type": "boolean",
-            "description": "Block until the job finishes or the timeout expires; a timed-out wait leaves the job running. Defaults to false."
-          },
-          "timeout_ms": {
-            "type": "number",
-            "description": "Max wait in milliseconds with wait: true. Defaults to and is capped by configuration."
-          }
-        },
-        "required": [
-          "job_id"
+          "agent"
         ]
       }
     },
     {
       "name": "list_agents",
-      "description": "List subagents you started, with their ids, labels, and status. running means it is working; inactive means it is not currently working. You will be notified when a subagent finishes; there is no need to keep checking its status. Use send_message to continue the conversation.",
+      "description": "List your entire subagent tree: the root agent and all reachable continuable descendants, including yourself. Rows carry names, descriptions, and status. A descendant's name is its path from the root, such as reviewer/checker. You can message any other agent in the subagent tree. running means it is working; inactive means no turn is executing; it does not indicate task completion, success, or failure. corrupt, unsupported, or unavailable means this row's own descendants could not be read; the row itself is still a member you can message. While you remain active, you will be notified when a direct child finishes; there is no need to keep checking its status. Use send_message to continue the conversation.",
       "parameters": {
         "type": "object",
-        "properties": {
-          "scope": {
-            "type": "string",
-            "description": "children (default) lists direct children, which accept send_message in any status. descendants lists the whole tree below you with each entry's parent session id and depth; entries deeper than 1 accept only interrupt_agent.",
-            "enum": [
-              "children",
-              "descendants"
-            ]
-          }
-        }
-      }
-    },
-    {
-      "name": "pwsh",
-      "description": "Execute a PowerShell command (`pwsh -Command`) and return its stdout/stderr. Each call runs in a fresh pwsh process; pass `workdir` instead of using `cd`. Paths use native Windows form (`C:\\...`); read environment variables with `$env:NAME`. Managed `$env:DSH_*` variables expose current harness environment facts. Long output is truncated to its tail; the full output is saved to a file whose path is reported when available. On Windows a force-killed command settles as `[exit code: 1]` without a signal marker — treat it as an interruption, not a command failure. Commands may run under a file sandbox; a blocked file operation is reported as `[sandbox: file access denied under <mode> mode]`, a policy denial: do not retry another way. Under the Windows sandbox, read-only pwsh runs in PowerShell ConstrainedLanguage mode, while workspace-write stays in FullLanguage unless host policy says otherwise. In read-only, prefer cmdlets and core types (`[string]`, `[datetime]`, `[regex]`, `[guid]`); .NET static calls (`[System.IO.*]::`, `[math]::`), `Add-Type`, COM objects, and reflection fail with \"only core types\" errors. `-f` formatting, property access, and core cmdlets work. In both confined modes, programs cannot open named pipes, so a command that captures another program's output through piped stdio (Node.js `child_process.spawn`/`exec` with the default `stdio: 'pipe'`) fails with EPERM, while `stdio: 'inherit'` and `stdio: 'ignore'` spawns work and PowerShell's own pipelines are unaffected. That EPERM is the documented boundary: do not retry the command another way — escalate the exact command once or restructure it to avoid capturing output.",
-      "parameters": {
-        "type": "object",
-        "properties": {
-          "command": {
-            "type": "string",
-            "description": "The PowerShell command to execute."
-          },
-          "description": {
-            "type": "string",
-            "description": "Clear, concise description of what this command does in active voice, 5-10 words (shown in the UI). Examples: \"ls\" → \"List files in current directory\"; \"git status\" → \"Show working tree status\"; \"Get-Process\" → \"List running processes\"."
-          },
-          "timeoutMs": {
-            "type": "number",
-            "description": "Timeout in milliseconds. The executor applies its configured default and cap; on expiry the command moves to the background as a job instead of being killed."
-          },
-          "workdir": {
-            "type": "string",
-            "description": "Working directory for this command. Defaults to the session workspace; a relative path is resolved against it."
-          },
-          "run_in_background": {
-            "type": "boolean",
-            "description": "Run in the background and return a job id immediately (collect with job_output, stop with job_kill). No timeout applies."
-          },
-          "sandbox_permissions": {
-            "type": "string",
-            "description": "The narrowest wider sandbox mode for a one-shot retry of the exact command the sandbox just denied; the retry asks the user for approval.",
-            "enum": [
-              "workspace-write",
-              "danger-full-access"
-            ]
-          },
-          "justification": {
-            "type": "string",
-            "description": "Required with sandbox_permissions: one sentence for the user explaining why this exact command needs the wider access. Use the language of the user’s current request."
-          }
-        },
-        "required": [
-          "command",
-          "description"
-        ]
+        "properties": {}
       }
     },
     {
@@ -750,51 +810,14 @@
       }
     },
     {
-      "name": "run_code",
-      "description": "Execute a TypeScript program against the available tools. Takes two required arguments: `code`, the BODY of an async function (erasable syntax only; top-level `await` and `return` work), and `description`, a short summary of what the program does. Call tools as `await tools.name(args)` per the declarations in the system prompt. Only what you print or return is program output — curate it. Image-bearing subtool results are attached after the run. Each call runs in a fresh Node process. Node APIs are available through await import(...). Relative paths use the supplied working directory; process.env starts empty. Direct filesystem access follows this execution's sandbox policy. The working directory is the Session's current directory. A sandbox escalation approves this complete program for one execution only. Nested tools retain their own policies and approvals. Request wider access only after evidence of a denial. Earlier effects may already have completed: inspect them before explicitly retrying. Programs are never replayed automatically.",
-      "parameters": {
-        "type": "object",
-        "properties": {
-          "code": {
-            "type": "string",
-            "description": "The program: the body of an async TypeScript function."
-          },
-          "description": {
-            "type": "string",
-            "description": "Clear, concise description of what this program does in active voice, 5-10 words (shown in the UI). Examples: \"Count TODO markers across packages\"; \"Read failing test and its fixture\"; \"Rename config key in every cordis.yml\"."
-          },
-          "timeoutMs": {
-            "type": "number",
-            "description": "Positive elapsed-time budget in milliseconds, including nested tool and approval waits. Default 120000; capped at 600000. Zero does not disable the deadline."
-          },
-          "sandbox_permissions": {
-            "type": "string",
-            "description": "Wider sandbox mode for this complete program execution; requires justification and approval.",
-            "enum": [
-              "workspace-write",
-              "danger-full-access"
-            ]
-          },
-          "justification": {
-            "type": "string",
-            "description": "Reason this complete program needs wider access, shown to the user for approval. Use the language of the user’s current request."
-          }
-        },
-        "required": [
-          "code",
-          "description"
-        ]
-      }
-    },
-    {
       "name": "send_message",
-      "description": "Send a message to an agent. A working agent receives it at its next step; an idle agent starts a new turn with it. Returns delivery confirmation, not the agent's answer.",
+      "description": "Send a message to an agent. A working agent receives it at its next step; an idle agent starts a new turn with it. Returns delivery confirmation.",
       "parameters": {
         "type": "object",
         "properties": {
-          "agent_id": {
+          "agent": {
             "type": "string",
-            "description": "The agent id of your direct continuable child, or your direct parent when you are a resident continuable child."
+            "description": "The name of another agent in your subagent tree, as shown by list_agents."
           },
           "message": {
             "type": "string",
@@ -802,44 +825,32 @@
           }
         },
         "required": [
-          "agent_id",
+          "agent",
           "message"
         ]
       }
     },
     {
-      "name": "skill",
-      "description": "Load the full instructions for a skill. Call it before acting on a task that names or clearly matches a skill in the session skill catalog.",
-      "parameters": {
-        "type": "object",
-        "properties": {
-          "name": {
-            "type": "string",
-            "description": "The exact skill name from the available skills list."
-          }
-        },
-        "required": [
-          "name"
-        ]
-      }
-    },
-    {
       "name": "subagent",
-      "description": "Delegate a self-contained task to a subagent (a separate agent that works in its own context) to offload focused, independent work — research, a scoped implementation, an analysis — so it does not consume this conversation's context. The subagent returns its result, not its intermediate steps. It runs in the background by default and returns a subagent id you can continue with `send_message`; you are notified when the run settles.",
+      "description": "Delegate a self-contained task to a subagent (a separate agent that works in its own context) to offload focused, independent work — research, a scoped implementation, an analysis — so it does not consume this conversation's context. The subagent returns its result, not its intermediate steps. This tool starts an independently managed subagent and immediately returns its name. If you are still online when it finishes, the runtime automatically delivers its completion notice. The notice includes the final answer unless the child sent you a message just before finishing. Use `send_message` to steer it while running or continue its conversation after it finishes.",
       "parameters": {
         "type": "object",
         "properties": {
+          "cwd": {
+            "type": "string",
+            "description": "Initial child working directory. Relative paths use your current directory; omitted inherits it. Later directory changes in either agent are independent."
+          },
           "description": {
             "type": "string",
-            "description": "A short (3-5 word) description of the delegated task, for display."
+            "description": "A short (3-5 word) description of the delegated task, for display. Use the language of the user's current request."
+          },
+          "name": {
+            "type": "string",
+            "description": "Optional short name for the subagent, unique among the subagents you create: lower-case letters, digits, and hyphens, starting with a letter, at most 32 characters; lead is reserved for the root agent. Omitted names default to agent-1, agent-2, and so on."
           },
           "prompt": {
             "type": "string",
             "description": "The complete, self-contained task for the subagent. It does not share this conversation's context, so include everything it needs."
-          },
-          "run_in_background": {
-            "type": "boolean",
-            "description": "Defaults to true. Set false only when your next action depends on the result."
           }
         },
         "required": [
@@ -850,13 +861,21 @@
     },
     {
       "name": "subagent_fork",
-      "description": "Delegate a task to a subagent that inherits this conversation: a child agent seeded with all completed turns so far (it does not see the current in-flight turn). Use this when the subtask builds on this conversation's context — a follow-up analysis, a review, a continuation — without consuming this conversation's context for the work itself. You receive its result, not its intermediate steps. This call waits for the subagent and returns its result.",
+      "description": "Delegate a task to a subagent that inherits this conversation: a child agent seeded with all completed turns so far (it does not see the current in-flight turn). Use this when the subtask builds on this conversation's context — a follow-up analysis, a review, a continuation — without consuming this conversation's context for the work itself. You receive its result, not its intermediate steps. This tool starts an independently managed subagent and immediately returns its name. If you are still online when it finishes, the runtime automatically delivers its completion notice. The notice includes the final answer unless the child sent you a message just before finishing. Use `send_message` to steer it while running or continue its conversation after it finishes.",
       "parameters": {
         "type": "object",
         "properties": {
+          "cwd": {
+            "type": "string",
+            "description": "Initial child working directory. Relative paths use your current directory; omitted inherits it. Later directory changes in either agent are independent."
+          },
           "description": {
             "type": "string",
-            "description": "A short (3-5 word) description of the delegated task, for display."
+            "description": "A short (3-5 word) description of the delegated task, for display. Use the language of the user's current request."
+          },
+          "name": {
+            "type": "string",
+            "description": "Optional short name for the subagent, unique among the subagents you create: lower-case letters, digits, and hyphens, starting with a letter, at most 32 characters; lead is reserved for the root agent. Omitted names default to agent-1, agent-2, and so on."
           },
           "prompt": {
             "type": "string",
@@ -954,6 +973,19 @@
       }
     },
     {
+      "name": "wait_agent",
+      "description": "Wait for input at your next step, including agent messages, completion notifications, and user steering. Returns immediately if new input is pending. `timedOut: false` means new input is pending. Pending input is delivered to the model after code execution finishes.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "timeout_ms": {
+            "type": "integer",
+            "description": "Wait duration in milliseconds, from 10000 through 3600000. Defaults to 30000."
+          }
+        }
+      }
+    },
+    {
       "name": "web_fetch",
       "description": "Fetch the content of a specific HTTP(S) URL and return it decoded to text.",
       "parameters": {
@@ -977,7 +1009,7 @@
         "properties": {
           "queries": {
             "type": "array",
-            "description": "1–4 search queries; their results are merged.",
+            "description": "1–10 search queries; their results are merged.",
             "items": {
               "type": "string"
             }
@@ -1067,6 +1099,19 @@
       }
     },
     {
+      "name": "working_directory",
+      "description": "Read the current working directory, or change it with cd. Relative paths use the current directory. Existing shells and running processes keep their own directories.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "cd": {
+            "type": "string",
+            "description": "Existing directory to enter. Omit to read the current directory."
+          }
+        }
+      }
+    },
+    {
       "name": "write",
       "description": "Create or fully replace a UTF-8 text file.",
       "parameters": {
@@ -1074,7 +1119,7 @@
         "properties": {
           "file_path": {
             "type": "string",
-            "description": "Path to write, resolved by the filesystem backend."
+            "description": "Path to write, resolved by the filesystem backend. Provide `file_path` before `content` in the arguments."
           },
           "content": {
             "type": "string",

@@ -1,6 +1,6 @@
 /** Load the spreadsheet renderer only when a supported workbook is opened. */
 import { lazy, Suspense, type ReactNode } from 'react'
-import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
+import type { FactoryComponentPropsOf, PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 import type { DocumentPreviewProps } from '../document/contract.ts'
 import { excelFormat, type ExcelFormat } from './format.ts'
 import type { ExcelLimits } from './model.ts'
@@ -13,7 +13,26 @@ export type ExcelBodyProps = DocumentPreviewProps & PropsLocale<'sidebarExcel'> 
 /** Lazily loaded renderer input with the parser choice and main-bundle loading content. */
 export type LoadedExcelBodyProps = ExcelBodyProps & { readonly format: ExcelFormat; readonly loading: ReactNode }
 
+/** Complete, authorized spreadsheet bytes supplied by a standalone preview owner. */
+export interface ExcelPreviewInput {
+  readonly bytes: Uint8Array<ArrayBuffer>
+  readonly fileName: string
+}
+
+declare module '@deepseek-ai/dsh-client-ui-slots' {
+  interface SlotFactoryMap {
+    /** Read-only spreadsheet preview outside a Session tab. */
+    'document.preview.excel': {
+      scope: 'root'
+      props: ExcelPreviewInput
+      inject: { limits: ExcelLimits }
+      locale: 'sidebarExcel'
+    }
+  }
+}
+
 const LoadedExcelBody = lazy(async () => ({ default: (await import('./excel.tsx')).ExcelBody }))
+const LoadedExcelPreview = lazy(async () => ({ default: (await import('./excel.tsx')).ExcelPreview }))
 
 /**
  * Load the browser spreadsheet renderer for every registered format.
@@ -25,5 +44,20 @@ export function LazyExcelBody(props: ExcelBodyProps): ReactNode {
   const loading = <LoadingIndicator label={props.t('loading')} />
   return <Suspense fallback={loading}>
     <LoadedExcelBody {...props} format={format} loading={loading} />
+  </Suspense>
+}
+
+/**
+ * Load the browser spreadsheet renderer for an authorized standalone workbook.
+ * @param props - Complete workbook bytes, filename, parser limits, and localized copy.
+ * @returns Localized loading state or Excel preview.
+ */
+export function LazyExcelPreview({
+  bytes, fileName, limits, t,
+}: FactoryComponentPropsOf<'document.preview.excel'>): ReactNode {
+  const format = excelFormat(fileName)
+  const loading = <LoadingIndicator label={t('loading')} />
+  return <Suspense fallback={loading}>
+    <LoadedExcelPreview data={bytes} format={format} limits={limits} t={t} loading={loading} />
   </Suspense>
 }

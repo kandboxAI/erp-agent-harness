@@ -16,7 +16,7 @@ class FakeResponse extends EventEmitter {
 
 const command: NavigationCommand = {
   requestId: 'request-1',
-  path: '/students/list',
+  path: '/inventory/suppliers',
   query: { keyword: '张三' },
   replace: false,
 }
@@ -28,9 +28,9 @@ describe('ERP navigation Host broker', () => {
     broker.connect(response as unknown as ServerResponse)
 
     const result = broker.dispatch(command, new AbortController().signal)
-    expect(response.writes.join('')).toContain('"path":"/students/list"')
-    expect(broker.acknowledge({ requestId: command.requestId, ok: true, actualPath: '/students/list' })).toBe(true)
-    await expect(result).resolves.toEqual({ requestId: command.requestId, ok: true, actualPath: '/students/list' })
+    expect(response.writes.join('')).toContain('"path":"/inventory/suppliers"')
+    expect(broker.acknowledge({ requestId: command.requestId, ok: true, actualPath: '/inventory/suppliers' })).toBe(true)
+    await expect(result).resolves.toEqual({ requestId: command.requestId, ok: true, actualPath: '/inventory/suppliers' })
 
     response.emit('close')
     await expect(broker.dispatch({ ...command, requestId: 'request-2' }, new AbortController().signal))
@@ -39,12 +39,12 @@ describe('ERP navigation Host broker', () => {
   })
 
   it('accepts every internal ERP route and rejects external-shaped or embedded-query paths', () => {
-    expect(isAllowedErpPath('/education/course-schedule')).toBe(true)
+    expect(isAllowedErpPath('/inventory/stock-summary')).toBe(true)
     expect(isAllowedErpPath('/system/role/index')).toBe(true)
     expect(isAllowedErpPath('/future-module/page')).toBe(true)
     expect(isAllowedErpPath('/login')).toBe(true)
-    expect(isAllowedErpPath('//example.com/education')).toBe(false)
-    expect(isAllowedErpPath('/education/list?unsafe=true')).toBe(false)
+    expect(isAllowedErpPath('//example.com/inventory')).toBe(false)
+    expect(isAllowedErpPath('/inventory/list?unsafe=true')).toBe(false)
     expect(isAllowedErpPath('/%5cexample.com')).toBe(false)
   })
 })

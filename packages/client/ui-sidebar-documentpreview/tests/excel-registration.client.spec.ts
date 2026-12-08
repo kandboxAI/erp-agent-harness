@@ -5,7 +5,7 @@ import { makeTranslate } from '@deepseek-ai/dsh-client-test-runtime'
 import { binaryDocumentPath, DocumentPreviewRegistry } from '../src/client/document/registry.ts'
 import { Config } from '../src/config.ts'
 import { apply } from '../src/client/excel/index.ts'
-import { LazyExcelBody } from '../src/client/excel/LazyExcelBody.tsx'
+import { LazyExcelBody, LazyExcelPreview } from '../src/client/excel/LazyExcelBody.tsx'
 import { en, ja, zh, es, fr, de, ru, pt } from '../src/client/excel/locales.ts'
 
 it('registers complete binary reads and removes the slot and locale on disposal', async () => {
@@ -13,11 +13,15 @@ it('registers complete binary reads and removes the slot and locale on disposal'
   const registry = new DocumentPreviewRegistry()
   const removeLocale = vi.fn()
   const removeBody = vi.fn()
+  const removeFactory = vi.fn()
   const registerLocale = vi.fn(() => removeLocale)
   const register = vi.fn((_options: unknown, _component: unknown) => removeBody)
+  const registerFactory = vi.fn((_options: unknown, _component: unknown) => removeFactory)
   ctx.provide('documentPreviews', registry)
   ctx.provide('locale', { register: registerLocale, bind: () => makeTranslate(en) } as never)
-  ctx.provide('slots', { inject: (_name: string, callback: () => () => void) => callback(), register } as never)
+  ctx.provide('slots', {
+    inject: (_name: string, callback: () => () => void) => callback(), register, registerFactory,
+  } as never)
   const limits = Config({}).excel
   const fiber = ctx.plugin({ apply: (scope) => { apply(scope, limits) } })
   try {
@@ -35,8 +39,15 @@ it('registers complete binary reads and removes the slot and locale on disposal'
     expect(options).toMatchObject({ locale: 'sidebarExcel' })
     expect(options.inject).toBeTypeOf('function')
     expect(options.inject()).toEqual({ limits })
+    expect(registerFactory).toHaveBeenCalledOnce()
+    expect(registerFactory.mock.calls[0]![1]).toBe(LazyExcelPreview)
+    expect(registerFactory.mock.calls[0]![0]).toMatchObject({
+      name: 'document.preview.excel', scope: 'root', locale: 'sidebarExcel',
+    })
+    expect((registerFactory.mock.calls[0]![0] as { inject: () => unknown }).inject()).toEqual({ limits })
   } finally { await fiber.dispose() }
   expect(registry.getSnapshot()).toEqual([])
   expect(removeLocale).toHaveBeenCalledOnce()
   expect(removeBody).toHaveBeenCalledOnce()
+  expect(removeFactory).toHaveBeenCalledOnce()
 })

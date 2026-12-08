@@ -28,7 +28,7 @@ interface PlatformSessionEvent {
 export interface ErpToolRequest {
   readonly type: 'erp-tool-request'
   readonly requestId: string
-  readonly kind: 'api' | 'navigate' | 'feedback-image' | 'feedback-review'
+  readonly kind: 'api' | 'navigate' | 'feedback-image' | 'feedback-review' | 'material-library'
   readonly method?: string
   readonly path: string
   readonly body?: string | null
@@ -105,7 +105,7 @@ function isDesktopHostEvent(message: unknown): message is DesktopHostEvent {
       return typeof candidate.message === 'string' && (candidate.diagnostic === undefined || typeof candidate.diagnostic === 'string')
     case 'erp-tool-request':
       return typeof candidate.requestId === 'string' && candidate.requestId.length <= 128
-        && (candidate.kind === 'api' || candidate.kind === 'navigate' || candidate.kind === 'feedback-image' || candidate.kind === 'feedback-review')
+        && (candidate.kind === 'api' || candidate.kind === 'navigate' || candidate.kind === 'feedback-image' || candidate.kind === 'feedback-review' || candidate.kind === 'material-library')
         && typeof candidate.path === 'string' && candidate.path.length <= 4096
         && (candidate.method === undefined || typeof candidate.method === 'string')
         && (candidate.body === undefined || candidate.body === null || typeof candidate.body === 'string')
@@ -298,6 +298,11 @@ export class DesktopHostProcess {
   }
 
   /** Keep only a short-lived ERP gateway credential inside the local Host process. */
+  invalidateErpAuth(): void {
+    const child = this.child
+    if (child?.connected && !this.stopping) child.send({ type: 'erp-auth-invalidated' })
+  }
+
   setErpGatewayToken(token: string | null): void {
     const child = this.child
     if (child === undefined || !child.connected || this.failureReported || this.stopping) return

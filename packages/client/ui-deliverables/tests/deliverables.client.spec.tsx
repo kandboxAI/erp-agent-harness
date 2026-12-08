@@ -1153,3 +1153,29 @@ it('contributes file artifacts to the tail list only for turns with deliveries',
   view.rerender(<DeliverablesTail {...props} {...withFile} />)
   expect(view.getByText('report.md')).toBeTruthy()
 })
+
+it('translates synthetic external session coordinates to the backing local session for file actions and save-to-library URLs', () => {
+  const controller = new PresentedOpenController()
+  const props = openProps(controller)
+  const seenUrls: string[] = []
+  const renderSlot = vi.fn((_name: string, input: { actionUrl: string; onAction: (action: 'open' | 'reveal') => Promise<unknown> }) => {
+    seenUrls.push(input.actionUrl)
+    return <button type="button" onClick={() => { void input.onAction('open') }}>SaveOrOpen</button>
+  })
+  const externalId = SessionId('erp-shared-1')
+  const localId = SessionId('local-exec-1')
+  props.openPresented.mockResolvedValue({ kind: 'opened' } as never)
+  const view = render(<Deliverables
+    {...props}
+    renderSlot={renderSlot as never}
+    matched={{ changes: null, presented: [{ path: '请假汇总.xlsx', seq: 20_007, index: 0 }] }}
+    openFile={() => {}}
+    sessionId={externalId}
+    resolveExecutionSession={id => id === externalId ? localId : undefined}
+    resolveCoordinates={(id, seq) => id === externalId && seq === 20_007 ? { sessionId: localId, seq: 17 } : undefined}
+    t={makeTranslate(en)}
+  />)
+  expect(seenUrls).toEqual([`api/present.open?sessionId=${localId}&seq=17&index=0`])
+  fireEvent.click(view.getByRole('button', { name: 'SaveOrOpen' }))
+  expect(props.openPresented).toHaveBeenCalledWith(localId, 17, 0, 'open', undefined)
+})

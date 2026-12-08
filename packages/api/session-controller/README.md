@@ -116,6 +116,8 @@ Blockquotes travel as ordinary prompt text without quote metadata. Local submiss
 
 An empty `prompt.content` array requests a new turn only for an eligible failed, idle ordinary Session in queue mode. Pending human input prevents admission; non-waking injected context is retained. `conversationContinuation` supplies the shared six-code manual policy, independently of provider retry configuration. The input follows ordinary inbox and Loop admission and records an empty `user/message` with `source.kind: 'retry'`; its input identity and caller metadata support deduplication and recovery. Whitespace-only text parts remain invalid.
 
+External Session sources may publish `removedIndexes` alongside message pages when replacing a previously displayed text message with its complete local turn. The client removes those indexes and replaces existing indexes that carry local events without moving the read cursor backwards; unrelated history remains available. This affects the external client view and does not change persisted Session events.
+
 <a id="model-experience"></a>
 ## Model Experience
 

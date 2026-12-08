@@ -224,7 +224,7 @@ export function registerErpNavigation(ctx: Context, config: Config): () => void 
     try {
       const disposeTool = ctx.tools.register(defineTool({
         name: 'erp_open_page',
-        description: 'Open any page inside the embedded ERP without clicking UI elements. Use an absolute in-app route returned by the ERP menu or route metadata. Examples: /welcome, /students/list, /system/role/index, /system/user/index, /system/menu/index. This tool only navigates; use erp_api for reading or changing ERP data.',
+        description: 'Open any page inside the embedded ERP without clicking UI elements. Use an absolute in-app route returned by the ERP menu or route metadata. Examples: /welcome, /system/role/index, /system/user/index, /system/menu/index. This tool only navigates; use erp_api for reading or changing ERP data.',
         parameters: {
           path: { type: 'string', required: true, description: 'Absolute ERP frontend route beginning with /.' },
           query: { type: 'object', additionalProperties: true, description: 'Optional primitive Vue Router query values.' },

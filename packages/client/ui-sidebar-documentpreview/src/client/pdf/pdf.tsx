@@ -37,37 +37,58 @@ type LoadState =
 
 const DEFAULT_PDF_VIEW: PdfView = { page: 1 }
 const FIT_WIDTH: ZoomPreference = { kind: 'fit-width' }
+
+interface PdfReaderProps extends PropsLocale<'sidebarPdf'> {
+  readonly data: Uint8Array<ArrayBuffer> | undefined
+  readonly signal: AbortSignal
+  readonly view: PdfView
+  readonly pageLimit?: number
+  readonly pageVisible: (page: number) => void
+  readonly setPreference: (preference: ZoomPreference) => void
+  readonly scrollportRef: ZoomViewportProps['scrollportRef']
+  readonly ZoomViewport: ComponentType<ZoomViewportProps>
+  readonly zoomSurfaceClass: string
+  readonly loading: ReactNode
+}
+
 /**
- * Present a PDF with tab-local viewing preferences and component-owned rendering resources.
- * @param props - complete bytes, framework-owned tab/store/locale seats, and main-bundle loading content.
- * @returns the PDF reader.
+ * Adapt sidebar tab preferences to the shared PDF reader.
+ * @param props - Document bytes and the tab's viewing state and lifetime.
+ * @returns The PDF reader bound to this tab.
  */
 export function PdfBody(props: PdfBodyProps & { readonly loading: ReactNode }): ReactNode {
   const { tab } = props.useTabInfo()
   const view = props.useStore(state => state.byTab[tab.id] ?? DEFAULT_PDF_VIEW)
-  const data = props.content.kind === 'bytes' ? props.content.data : undefined
+  const { retainTab, actions, t, ZoomViewport, zoomSurfaceClass, scrollportRef, loading } = props
+  const pageVisible = useCallback((page: number): void => { actions.page(tab.id, page) }, [actions, tab.id])
+  const setPreference = useCallback((value: ZoomPreference): void => { actions.zoom(tab.id, value) }, [actions, tab.id])
+  useEffect(() => { retainTab(tab.id, tab.signal) }, [retainTab, tab.id, tab.signal])
+  return <PdfReader data={props.content.kind === 'bytes' ? props.content.data : undefined} signal={tab.signal}
+    view={view} pageVisible={pageVisible} setPreference={setPreference} scrollportRef={scrollportRef}
+    ZoomViewport={ZoomViewport} zoomSurfaceClass={zoomSurfaceClass} loading={loading} t={t} />
+}
+
+/**
+ * Render authorized PDF bytes independently of their source and presentation host.
+ * @param props - Read-only document bytes, viewing state, and rendering lifetime.
+ * @returns The PDF pages and viewport, or a local load state.
+ */
+export function PdfReader(props: PdfReaderProps): ReactNode {
+  const { data, signal: ownerSignal, view, t, ZoomViewport, zoomSurfaceClass, pageVisible, setPreference } = props
   const [load, setLoad] = useState<LoadState>()
   const [attempt, setAttempt] = useState(0)
   const [pageWidth, setPageWidth] = useState<number>()
   const [renderZoom, setRenderZoom] = useState(1)
-  const { retainTab, actions, t, ZoomViewport, zoomSurfaceClass } = props
   const preference = view.zoom ?? FIT_WIDTH
   const labels: ZoomLabels = {
     controls: t('zoomControls'), menu: t('zoomMenu'), out: t('zoomOut'), into: t('zoomIn'),
     fitWidth: t('zoomFitWidth'), value: percent => t('zoomValue', { percent }),
   }
-  const pageVisible = useCallback((page: number): void => {
-    actions.page(tab.id, page)
-  }, [actions, tab.id])
-  const setPreference = useCallback((value: ZoomPreference): void => {
-    actions.zoom(tab.id, value)
-  }, [actions, tab.id])
 
-  useEffect(() => { retainTab(tab.id, tab.signal) }, [retainTab, tab.id, tab.signal])
   useEffect(() => {
-    if (data === undefined || tab.signal.aborted) return
+    if (data === undefined || ownerSignal.aborted) return
     const lifetime = new AbortController()
-    const signal = AbortSignal.any([lifetime.signal, tab.signal])
+    const signal = AbortSignal.any([lifetime.signal, ownerSignal])
     setLoad(undefined)
     const session = openPdf(data, signal, (error) => {
       if (!signal.aborted) setLoad({ kind: 'failed', data, error })
@@ -80,7 +101,7 @@ export function PdfBody(props: PdfBodyProps & { readonly loading: ReactNode }): 
       lifetime.abort()
       void session.dispose()
     }
-  }, [data, tab.signal, attempt])
+  }, [data, ownerSignal, attempt])
   if (data === undefined) return <p className={css.status} role="alert">{t('unsupported')}</p>
   if (load?.data !== data) return props.loading
   if (load.kind === 'failed') {
@@ -89,15 +110,18 @@ export function PdfBody(props: PdfBodyProps & { readonly loading: ReactNode }): 
       <Button size="sm" onClick={() => { setAttempt(value => value + 1) }}>{t('retry')}</Button>
     </div>
   }
+  if (props.pageLimit !== undefined && load.document.numPages > props.pageLimit) {
+    return <p className={css.status} role="alert">{t('unsupported')}</p>
+  }
   const pages = <section className={css.body} data-pdf-preview>
     {Array.from({ length: load.document.numPages }, (_, index) => (
       <PdfPage key={index} document={load.document} page={index + 1}
-        requested={index === 0 || view.page === index + 1} onVisible={pageVisible} signal={tab.signal}
+        requested={index === 0 || view.page === index + 1} onVisible={pageVisible} signal={ownerSignal}
         onWidth={index === 0 ? setPageWidth : undefined} zoom={renderZoom} zoomSurfaceClass={zoomSurfaceClass} t={t} />
     ))}
   </section>
   return <ZoomViewport preference={preference} intrinsicWidth={pageWidth} horizontalInset={24} labels={labels}
-    signal={tab.signal} scrollportRef={props.scrollportRef} onPreference={setPreference} onRenderZoom={setRenderZoom}>
+    signal={ownerSignal} scrollportRef={props.scrollportRef} onPreference={setPreference} onRenderZoom={setRenderZoom}>
     {pages}
   </ZoomViewport>
 }

@@ -3,3 +3,13 @@
 - insert:
     - id: erp-user-context-fixture
       name: './erp.mjs'
+
+# This scenario isolates ERP context from platform-specific skill catalogs.
+- id: tool-skill
+  disabled: true
+- id: tool-bash
+  disabled: true
+- id: tool-pwsh
+  disabled: true
+- id: tool-jobs
+  disabled: true

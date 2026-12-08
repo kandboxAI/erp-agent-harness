@@ -36,7 +36,7 @@ import { abbreviateHomePath, fileAddressFor, resolveWorkspacePath } from '@deeps
 import { en, ja, es, fr, de, ru, pt, NS, zh, type ReferenceKey } from './locales.ts'
 import { registerKnowledgeReferences } from './knowledge.ts'
 import { registerKnowledgeCitations } from './knowledge-citation.ts'
-import { KnowledgeReference, knowledgeReferenceRule } from './KnowledgeReference.tsx'
+import { KnowledgeDocReference, KnowledgeReference, knowledgeDocReferenceRule, knowledgeReferenceRule } from './KnowledgeReference.tsx'
 
 declare module '@deepseek-ai/dsh-api-session-controller/client' {
   interface SessionReferenceSourceMap {
@@ -64,15 +64,21 @@ export function apply(ctx: ClientContext): void {
   ctx.uiConversation.userText.register(fileReferenceRule)
   ctx.uiConversation.userText.register(folderReferenceRule)
   ctx.uiConversation.userText.register(knowledgeReferenceRule)
+  ctx.uiConversation.userText.register(knowledgeDocReferenceRule)
   ctx.slots.inject('conversation.user.text.node', function* () {
     yield ctx.slots.register({ name: 'conversation.user.text.node', key: 'knowledge', priority: 100 }, KnowledgeReference)
+    yield ctx.slots.register({ name: 'conversation.user.text.node', key: 'knowledgeDoc', priority: 100 }, KnowledgeDocReference)
     yield ctx.slots.register({
       name: 'conversation.user.text.node', key: 'file', priority: 100, locale: NS,
       inject: (sessionId: UserTextNodeProps<'file'>['sessionId']): FileReferenceInjected => ({
-        resolveFilePath: path => resolveWorkspacePath(sessions.list.getSnapshot().byId[sessionId]?.cwd, path),
+        resolveFilePath: (path) => {
+          const targetId = sessions.externalExecutionSessionId?.(sessionId) ?? sessionId
+          return resolveWorkspacePath(sessions.list.getSnapshot().byId[targetId]?.cwd, path)
+        },
         openFile: (path) => {
-          const cwd = sessions.list.getSnapshot().byId[sessionId]?.cwd
-          ctx.sidebarRight.openResource(fileAddressFor(sessionId, cwd, path))
+          const targetId = sessions.externalExecutionSessionId?.(sessionId) ?? sessionId
+          const cwd = sessions.list.getSnapshot().byId[targetId]?.cwd
+          ctx.sidebarRight.openResource(fileAddressFor(targetId, cwd, path))
         },
       }),
     }, FileReference)
@@ -84,23 +90,29 @@ export function apply(ctx: ClientContext): void {
     showGroupTitle: false,
     async candidates(session: ClientSessionContext, { query, quoted, drilled, signal }) {
       if (knowledgeEnabled && quoted !== true && query.startsWith('kb:')) return []
-      if (sessions.binding(session.sessionId) === undefined) {
-        throw new Error(`reference candidates require a retained session "${session.sessionId}"`)
+      let targetId: typeof session.sessionId | undefined = session.sessionId
+      if (sessions.isExternal(session.sessionId)) {
+        targetId = sessions.externalExecutionSessionId?.(session.sessionId)
+          ?? await sessions.ensureExternalExecutionSession?.(session.sessionId, signal)
+        if (signal.aborted || targetId === undefined) return []
+      }
+      if (sessions.binding(targetId) === undefined) {
+        throw new Error(`reference candidates require a retained session "${targetId}"`)
       }
       const [fileItems, sessionItems] = await sessions.using(
-        session.sessionId,
+        targetId,
         { source: 'referenceCandidates', signal },
         async (reference) => {
           signal.throwIfAborted()
           const state = reference.binding.session.getSnapshot()
           if (state.openState !== 'open') {
-            throw state.openError ?? new Error(`session "${session.sessionId}" is not open`)
+            throw state.openError ?? new Error(`session "${targetId}" is not open`)
           }
-          const fileLookup = ctx.remote.fileReferences.list(session.sessionId, query, signal)
+          const fileLookup = ctx.remote.fileReferences.list(targetId, query, signal)
             .then(result => result.ok ? result.value : [])
           const sessionLookup = quoted === true
             ? Promise.resolve([] as SessionReferenceMentionCandidate[])
-            : ctx.remote.sessionReferenceResolver.candidates(session.sessionId, query, signal)
+            : ctx.remote.sessionReferenceResolver.candidates(targetId, query, signal)
               .then(result => result.ok ? result.value : [])
           return Promise.all([fileLookup, sessionLookup])
         },
@@ -114,7 +126,7 @@ export function apply(ctx: ClientContext): void {
       const listed = sessions.list.getSnapshot().byId
       const sessionRows = sessionItems.map((candidate) => {
         const summary = listed[candidate.sessionId]
-        const child = summary?.origin === 'subagent' && summary.parentId === session.sessionId
+        const child = summary?.origin === 'subagent' && summary.parentId === targetId
         return {
           child,
           row: sessionCandidate(
@@ -173,8 +185,9 @@ export function apply(ctx: ClientContext): void {
     openReference(session, { ref, appearance }) {
       if (appearance !== 'file') return false
       const path = ref.startsWith('@"') ? ref.slice(2, -1) : ref.slice(1)
-      const cwd = sessions.list.getSnapshot().byId[session.sessionId]?.cwd
-      ctx.sidebarRight.openResource(fileAddressFor(session.sessionId, cwd, path))
+      const targetId = sessions.externalExecutionSessionId?.(session.sessionId) ?? session.sessionId
+      const cwd = sessions.list.getSnapshot().byId[targetId]?.cwd
+      ctx.sidebarRight.openResource(fileAddressFor(targetId, cwd, path))
       return true
     },
     codec: {

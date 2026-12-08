@@ -17,6 +17,7 @@ kind: "package-reference"
 - [个人提示词](#personal-instructions)
 - [快捷助手](#quick-assistant)
 - [模型体验](#model-experience)
+- [企业知识库](#knowledge-library)
 - [已知限制与待办工作](#known-limitations-and-deferred-work)
 
 <a id="use-this-package"></a>
@@ -33,7 +34,7 @@ kind: "package-reference"
 
 ## 个人提示词
 
-ERP 桌面端通过 `apps/desktop-host/erp-llm.patch.yml` 以 `settingsOnly: true` 挂载此插件，仅提供个人设置。显式挂载 iframe 的组合配置可使用内嵌面板、快捷助手和框架导航工具。
+ERP 桌面端通过 `apps/desktop-host/erp-llm.patch.yml` 以 `settingsOnly: true` 挂载此插件，提供个人设置及宿主启用的知识库。显式挂载 iframe 的组合配置可使用内嵌面板、快捷助手和框架导航工具。
 
 ERP 桌面端在 Harness 设置中增加**个人提示词**。此页面读取当前 ERP 账号的身份、已生效角色模板名称及最终提示词，只允许编辑个人回答偏好，最多 2,000 个字符。保存后与 ERP 共用存储，从下一轮对话起生效。管理员维护角色模板，个人偏好不改变身份或权限。页面仅在桌面宿主发布对应个人设置接口时出现。请先登录 ERP。读取或保存失败时页面会提示，保存失败会保留草稿，重新加载可读取 ERP 已保存的内容。
 
@@ -84,6 +85,14 @@ ERP 面板可见时，快捷请求会在用户文本后附加精简的 ERP 页�
 #### KV Cache 影响
 
 页面上下文追加到新的用户消息，之前的消息保留其已记录的文本。
+
+<a id="knowledge-library"></a>
+
+## 企业知识库
+
+桌面宿主启用知识库桥后，ERP 桌面端会显示知识库与共享协作入口。个人资料、共享文档和生成文件保存使用经身份认证的固定目标接口。共享会话从获准 ERP 历史加载到外部会话视图；本地执行仍使用自己的工具和附件。切换账号时撤销已保留的共享视图和文档预览。服务端须单独启用知识库插件并升级数据库。
+
+知识库的“加入对话”将引用去重后插入输入框，保留已有草稿，不自动发送。共享文档进入同一知识库的协作会话，个人资料和本地文件进入最近的普通会话；共享会话拒绝加入个人资料。同名个人文件须确认替换并校验当前内容哈希；共享文件替换保留历史版本并经过 ERP 审核。保存结果未确认时，交付物继续显示待处理状态。
 
 <a id="known-limitations-and-deferred-work"></a>
 

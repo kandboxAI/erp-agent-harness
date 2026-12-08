@@ -29,8 +29,13 @@ export function registerKnowledgeCitations(ctx: Context): void {
           const response = await fetch('/api/erp/knowledge-citation', {
             method: 'POST', credentials: 'same-origin', cache: 'no-store', signal,
             headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ sessionId, document_id: source.document_id, source_hash_snapshot: source.source_hash_snapshot,
-              ...whole ? { page } : { chunk_no: source.chunk_no } }),
+            body: JSON.stringify({
+              sessionId,
+              document_id: source.document_id,
+              source_hash_snapshot: source.source_hash_snapshot,
+              ...source.scope === 'personal' ? { scope: 'personal' } : {},
+              ...whole ? { page } : { chunk_no: source.chunk_no },
+            }),
           })
           if (!response.ok) throw new Error(t(response.status === 409 ? 'citation.changed'
             : [401, 403, 404].includes(response.status) ? 'citation.denied' : 'citation.failed'))

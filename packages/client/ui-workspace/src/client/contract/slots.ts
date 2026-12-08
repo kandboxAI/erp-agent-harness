@@ -210,6 +210,8 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
      * contribute the action to the menu list as well for touch access.
      */
     'sidebar.workspaces.session.row.action': { kind: 'list'; scope: 'root'; owner: SessionRowOwnerProps }
+    /** Additional browseable sections rendered below Workspaces inside the shared sidebar scroller. */
+    'sidebar.workspaces.sections': { kind: 'list'; scope: 'root'; owner: Record<string, never> }
   }
 }
 
@@ -499,6 +501,7 @@ export type WorkspaceBrowserProps =
   & PropsRenderSlots<
     | 'sidebar.workspaces.directoryFlow'
     | 'sidebar.workspaces.session.row.action'
+    | 'sidebar.workspaces.sections'
     | 'sidebar.session.row.trailing'
     | 'sidebar.session.row.leading'
     | 'sidebar.session.row.hover'

@@ -240,3 +240,70 @@ it('checks ERP feedback permission before one independent, text-only model revie
     expect(models()).toHaveLength(1)
   } finally { manager.clear() }
 })
+
+it('rejects non-library paths and discards a library response after logout', async () => {
+  const pending = Promise.withResolvers<Response>()
+  const calls: string[] = []
+  const manager = new ErpLlmCredentialManager('https://erp.example.com', (url, init) => {
+    calls.push(url)
+    if (init.method === 'DELETE') return Promise.resolve(new Response(null, { status: 200 }))
+    if (url.endsWith('/api/llm-gateway/credential')) {
+      return Promise.resolve(Response.json({ code: 0, data: { access_token: 'gateway-token', expires_in: 120 } }))
+    }
+    return pending.promise
+  }, () => {})
+  try {
+    await manager.bind('erp-access-token-123456')
+    const before = calls.length
+    await expect(manager.requestMaterialLibrary('/api/knowledge/grants', '{}')).rejects.toThrow()
+    expect(calls).toHaveLength(before)
+    const reading = manager.requestMaterialLibrary('/api/knowledge/material-library/mine', '{}')
+    const rejected = expect(reading).rejects.toThrow('已切换')
+    manager.clear()
+    pending.resolve(Response.json({ code: 0, data: ['old-account-file'] }))
+    await rejected
+  } finally { manager.clear() }
+})
+
+it('proxies only the fixed personal-library delete action through the current ERP login', async () => {
+  const calls: Array<{ url: string; init: RequestInit }> = []
+  const fetcher = vi.fn(async (url: string, init: RequestInit) => {
+    calls.push({ url, init })
+    if (url.endsWith('/api/llm-gateway/credential')) {
+      return Response.json({ code: 0, data: { access_token: 'gateway-token', expires_in: 600 } })
+    }
+    return Response.json({ code: 0, data: { deleted: true } })
+  })
+  const manager = new ErpLlmCredentialManager('https://erp.example.com', fetcher, () => {})
+  await manager.bind('erp-access-token-123456')
+  const result = await manager.requestMaterialLibrary(
+    '/api/knowledge/material-library/delete', '{"file_id":"01900000-0000-7000-8000-000000000001"}',
+  )
+  expect(result.status).toBe(200)
+  expect(calls.at(-1)?.url).toBe('https://erp.example.com/api/knowledge/material-library/delete')
+  expect(calls.at(-1)?.init.headers).toMatchObject({ authorization: 'Bearer erp-access-token-123456' })
+  const matched = await manager.requestMaterialLibrary(
+    '/api/knowledge/material-library/match-documents', '{"base_id":"01900000-0000-7000-8000-000000000001","file_names":["方案.docx"]}',
+  )
+  expect(matched.status).toBe(200)
+  const revised = await manager.requestMaterialLibrary(
+    '/api/knowledge/material-library/revise', '{"base_id":"01900000-0000-7000-8000-000000000001","document_id":"01900000-0000-7000-8000-000000000002"}',
+  )
+  expect(revised.status).toBe(200)
+  const matchedPersonal = await manager.requestMaterialLibrary(
+    '/api/knowledge/material-library/match-personal', '{"file_names":["教案.docx"]}',
+  )
+  expect(matchedPersonal.status).toBe(200)
+  const replacedPersonal = await manager.requestMaterialLibrary(
+    '/api/knowledge/material-library/replace-personal', '{"target_file_id":"01900000-0000-7000-8000-000000000001","file_id":"01900000-0000-7000-8000-000000000002"}',
+  )
+  expect(replacedPersonal.status).toBe(200)
+  for (const action of ['delete-shared', 'shared-image-link', 'shared-document-link']) {
+    const reply = await manager.requestMaterialLibrary(
+      `/api/knowledge/material-library/${action}`, '{"document_id":"01900000-0000-7000-8000-000000000002"}',
+    )
+    expect(reply.status).toBe(200)
+  }
+  await expect(manager.requestMaterialLibrary('/api/knowledge/material-library/anything', '{}')).rejects.toThrow('无效')
+  manager.clear()
+})

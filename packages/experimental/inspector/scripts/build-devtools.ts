@@ -2,19 +2,38 @@
 import { createHash } from 'node:crypto'
 import { mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
+import { setTimeout as wait } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { buildFrontend } from './devtools/vite.ts'
 import { DEVTOOLS_NPM_VERSION, DEVTOOLS_SOURCE_REVISION } from './devtools/source.ts'
+
+const directoryRemoval = { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }
+const windowsRenameErrors = new Set(['EACCES', 'EBUSY', 'EPERM'])
 
 let pending: Promise<{ files: number; bytes: number }> | undefined
 
 /**
  * Build lib/devtools without network access, retaining relative Worker and asset URLs.
+ * Windows publication retries transient directory locks for a bounded interval.
  * @returns Published file count and bytes, excluding the distribution manifest.
  */
 export function buildDevtools(): Promise<{ files: number; bytes: number }> {
   pending ??= compile().finally(() => { pending = undefined })
   return pending
+}
+
+async function publish(source: string, output: string): Promise<void> {
+  await rm(output, directoryRemoval)
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      await rename(source, output)
+      return
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code
+      if (process.platform !== 'win32' || !windowsRenameErrors.has(code ?? '') || attempt === 9) throw error
+      await wait(75 * attempt)
+    }
+  }
 }
 
 async function compile(): Promise<{ files: number; bytes: number }> {
@@ -42,12 +61,11 @@ async function compile(): Promise<{ files: number; bytes: number }> {
       files: files.sort((left, right) => left.path.localeCompare(right.path)),
     }, null, 2)}\n`)
     const output = join(lib, 'devtools')
-    await rm(output, { recursive: true, force: true })
-    await rename(temporary, output)
+    await publish(temporary, output)
     console.log(`DevTools npm ${DEVTOOLS_NPM_VERSION}: ${files.length} files, ${bytes} bytes`)
     return { files: files.length, bytes }
   } finally {
-    await rm(temporary, { recursive: true, force: true })
+    await rm(temporary, directoryRemoval)
   }
 }
 

@@ -1,8 +1,10 @@
 version: 1
 scenario: erp-user-context
 profile: sdk
-composition: both
+composition: sdk-upload
 recording: authored
+environment:
+  DSH_PERMISSION_MODE: danger-full-access
 header:
   class: erp-user-context
   pin: true

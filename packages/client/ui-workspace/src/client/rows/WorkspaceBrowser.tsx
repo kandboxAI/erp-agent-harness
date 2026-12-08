@@ -1428,6 +1428,7 @@ export function WorkspaceBrowser({
                 t={t}
               />
             ))}
+        {wide && normalizedQuery === '' && renderSlot('sidebar.workspaces.sections', {})}
       </div>
 
       {workspaceActionRequest !== null && <WorkspaceDialogs key={`${workspaceActionRequest.action}/${workspaceActionRequest.workspaceId}`}

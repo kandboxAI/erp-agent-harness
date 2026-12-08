@@ -11,6 +11,7 @@ import {
   type ConversationViewDefinition,
 } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types'
+import { Session } from '../../../api/session-controller/src/client/sessions/session.ts'
 import { inspectSystemPrompt } from '../../ui-conversation/src/client/contract/system-prompt.ts'
 import { AssistantStreamAccumulator } from '@deepseek-ai/dsh-llm/assistant-stream'
 import { LlmAttemptId, ToolCallId } from '@deepseek-ai/dsh-llm/brand'
@@ -237,6 +238,30 @@ function toolResult(callId: string, text: string, isError = false) {
 }
 
 describe('built-in conversation node Definitions', () => {
+  it('renders distinct shared member messages and an assistant response through the native Chat nodes', async () => {
+    const session = new Session('shared' as never, {} as never, { external: {
+      title: '共享会话',
+      read: async () => ({ ok: true, value: { hasMore: false, messages: [
+        { id: 'author-a', index: 1, time: 10, role: 'user', text: '第一位成员' },
+        { id: 'author-b', index: 2, time: 20, role: 'user', text: '第二位成员' },
+        { id: 'ai', index: 3, time: 30, role: 'assistant', text: 'AI 回复正文' },
+      ] } }),
+      send: async () => ({ ok: true, value: { accepted: true } }),
+    } })
+    try {
+      await session.open()
+      const chat = snapshot(assembler(session.eventSource.getSnapshot().entries))
+      const rows = chat.order.map(key => chat.nodes.get(key))
+      const users = rows.filter(row => row?.kind === 'user')
+      expect(users.map(row => row?.anchorSeq)).toEqual([2, 10_002])
+      expect(rows.filter(row => row?.kind === 'assistant-step')).toEqual([
+        expect.objectContaining({ anchorSeq: 20_002, data: expect.objectContaining({
+          blocks: expect.arrayContaining([expect.objectContaining({ kind: 'text', text: 'AI 回复正文' })]),
+        }) }),
+      ])
+    } finally { await session.dispose() }
+  })
+
   it.each(['replay', 'live', 'prepend'] as const)('shows ordinary Context and developer tool changes in Chat order (%s)', (mode) => {
     const entries = [
       at(0, 'request/header', { reason: 'initial', header: {

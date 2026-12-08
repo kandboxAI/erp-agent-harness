@@ -278,3 +278,17 @@ it('joins a retired request during reset without retaining its late PDF in the n
     await closing
   } finally { completed.resolve(converted); await resetting; await h.close() }
 })
+
+it('resolves external Session ids before authorizing and rendering Office documents', async () => {
+  const h = await harness()
+  try {
+    h.ctx.provide('sessions', {
+      externalExecutionSessionId: (id: SessionId) => id === file.sessionId ? ('local-exec-1' as SessionId) : undefined,
+    } as never)
+    const result = await h.read(new AbortController().signal, '青岛介绍.docx')
+    expect(result.ok).toBe(true)
+    expect(h.readBytes).toHaveBeenCalledWith('local-exec-1', '青岛介绍.docx', { range: { offset: 0, length: 1 } }, expect.any(AbortSignal))
+    expect(h.stat).toHaveBeenCalledWith('local-exec-1', '青岛介绍.docx', expect.any(AbortSignal))
+    expect(h.render).toHaveBeenCalledWith('local-exec-1', '青岛介绍.docx', 'foreground', expect.any(AbortSignal))
+  } finally { await h.close() }
+})

@@ -1,5 +1,6 @@
 /** ERP tools use Electron main as the authenticated API and navigation boundary. */
 import { randomUUID } from 'node:crypto'
+import { registerMaterialLibrary } from './material-library.ts'
 import { completionReviewRequest, parseCompletionReview } from '@deepseek-ai/dsh-client-ui-ai-control'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-agent'
@@ -73,13 +74,23 @@ function queryOf(input: unknown): Record<string, Primitive> {
 }
 
 export class ErpDesktopTools {
+  private readonly authListeners = new Set<() => void>()
   private readonly pending = new Map<string, {
     resolve: (value: ToolReply) => void
     reject: (error: Error) => void
     timer: ReturnType<typeof setTimeout>
   }>()
 
-  constructor(private readonly apiOrigin: string, private readonly send: (message: object) => void) {}
+  constructor(readonly apiOrigin: string, private readonly send: (message: object) => void) {}
+
+  onAuthInvalidated(listener: () => void): () => void {
+    this.authListeners.add(listener)
+    return () => { this.authListeners.delete(listener) }
+  }
+
+  invalidateAuth(): void {
+    for (const listener of this.authListeners) listener()
+  }
 
   accept(message: unknown): void {
     if (message === null || typeof message !== 'object' || !('type' in message) || message.type !== 'erp-tool-result'
@@ -194,12 +205,12 @@ export class ErpDesktopTools {
 
         registerDesktopErp(ctx, {
           baseUrl: this.apiOrigin, timeoutMs: 30_000, maxResponseChars: 50_000, writeApprovalTimeoutMs: 300_000,
-          skillSources, skillCatalogRefreshMs, knowledgeFiles: true,
+          skillSources, skillCatalogRefreshMs, knowledgeFiles: true, knowledgeDeliveryPrompt: false,
         }, {
-          request: async (url, init, signal) => {
+          request: async (url, init, signal, options) => {
             if (url.origin !== new URL(this.apiOrigin).origin || !safePath(url.pathname)
               || url.username || url.password) throw new Error('ERP API 地址无效')
-            await this.requireErpCapability(DATA_CAPABILITY, signal)
+            if (options?.humanUi !== true) await this.requireErpCapability(DATA_CAPABILITY, signal)
             const reply = await this.request({ kind: 'api', method: init.method ?? 'GET', path: `${url.pathname}${url.search}`,
               body: typeof init.body === 'string' ? init.body : null }, signal)
             if (reply.error) throw new Error(reply.error)
@@ -272,9 +283,11 @@ export async function installErpDesktopTools(
   }
   // 桌面启动配置只发送一次；入口须先于登录完成发布，读取仍由动态 ERP 提供器鉴权。
   ctx.on('webserver/index-inject', (table) => {
+    table.push({ kind: 'global', name: '__DSH_MATERIAL_LIBRARY__', value: true })
     table.push({ kind: 'global', name: '__DSH_USER_CONTEXT_PATH__', value: '/api/erp-user-context' })
     table.push({ kind: 'global', name: '__DSH_KNOWLEDGE_BASES_PATH__', value: '/api/erp/knowledge-bases' })
   })
+  registerMaterialLibrary(ctx, tools)
   // Personal settings use a fixed authenticated target, separate from model tools.
   ctx.inject(['connection'], (scope) => {
     scope.effect(() => scope.connection.fetch.register({

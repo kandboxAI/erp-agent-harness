@@ -24,8 +24,8 @@ const standardProps = {
   useResource: unusedGlobalHook,
 }
 
-const current = { instructions: '简洁回答', role_names: ['班主任'], facts: ['负责班级：一班；任教：语文'],
-  applied_templates: [{ id: 'role-template', template_name: '班主任·工作指导' }], prompt: '班主任指导\n简洁回答' }
+const current = { instructions: '简洁回答', role_names: ['采购专员'], facts: ['职责：供应商审核'],
+  applied_templates: [{ id: 'role-template', template_name: '采购专员·工作指导' }], prompt: '采购专员指导\n简洁回答' }
 
 it.each([zh, en])('renders current identity and saves only personal preferences: %s', async (copy) => {
   let saved = { ...current }
@@ -33,7 +33,7 @@ it.each([zh, en])('renders current identity and saves only personal preferences:
     if (init.method === 'POST') {
       const payload = JSON.parse(init.body as string) as { instructions: string }
       expect(Object.keys(payload)).toEqual(['instructions'])
-      saved = { ...saved, instructions: payload.instructions, prompt: '班主任指导\n' + payload.instructions }
+      saved = { ...saved, instructions: payload.instructions, prompt: '采购专员指导\n' + payload.instructions }
     }
     return Response.json({ code: 0, data: saved })
   })

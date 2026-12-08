@@ -12,8 +12,11 @@ import type {} from '@deepseek-ai/dsh-api-session-controller/client'
  */
 export function sessionFilePath(ctx: Context, sessionId: SessionId): (path: string) => string {
   return (path) => {
-    const cwd = ctx.sessions.list.getSnapshot().byId[sessionId]?.cwd
-    const current = ctx.sessions.binding(sessionId)?.session.projections.faceOf('workingDirectory').getSnapshot() as string | null | undefined
+    const targetId = ctx.sessions.externalExecutionSessionId?.(sessionId) ?? sessionId
+    const byId = ctx.sessions.list.getSnapshot().byId
+    const cwd = byId[targetId]?.cwd ?? byId[sessionId]?.cwd
+    const current = (ctx.sessions.binding(targetId) ?? ctx.sessions.binding(sessionId))
+      ?.session.projections.faceOf('workingDirectory').getSnapshot() as string | null | undefined
     return resolveWorkspacePath(current ?? cwd, path)
   }
 }
