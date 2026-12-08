@@ -195,3 +195,36 @@ it('falls back to text chunks when shared Word PDF preview returns 404 or 503', 
 
   expect(await screen.findByText('降级文本正文')).toBeTruthy()
 })
+it.each([['pdf', 502, zh.libraryDownloadToView], ['xlsx', 413, zh.libraryPreviewTooLarge]] as const)(
+  'keeps the original download available when a .%s preview fails',
+  async (extension, status, message) => {
+    vi.stubGlobal('fetch', async () => new Response(null, { status }))
+    const download = vi.fn()
+    const viewer = vi.fn()
+    render(<MaterialFileDialog renderFactorySlot={viewer} t={makeTranslate(zh)} close={vi.fn()} saved={vi.fn()}
+      selection={{ kind: 'personal', id: 'file', name: '资料.' + extension, mediaType: 'application/octet-stream', download }} />)
+
+    expect((await screen.findByRole('alert')).textContent).toBe(message)
+    expect(viewer).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: zh.libraryDownload }))
+    expect(download).toHaveBeenCalledOnce()
+  },
+)
+
+it('aborts the pending preview when the file view unmounts', async () => {
+  const started = Promise.withResolvers<AbortSignal>()
+  vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
+    const signal = init.signal
+    if (!signal) throw new Error('Missing preview lifetime')
+    started.resolve(signal)
+    return new Promise<Response>((_resolve, reject) => {
+      signal.addEventListener('abort', () => { reject(signal.reason) }, { once: true })
+    })
+  })
+  const { unmount } = render(<MaterialFileDialog renderFactorySlot={vi.fn()} t={makeTranslate(zh)} close={vi.fn()} saved={vi.fn()}
+    selection={{ kind: 'personal', id: 'file', name: '资料.pdf', mediaType: 'application/pdf', download: vi.fn() }} />)
+  const signal = await started.promise
+  expect(signal.aborted).toBe(false)
+  unmount()
+  expect(signal.aborted).toBe(true)
+})

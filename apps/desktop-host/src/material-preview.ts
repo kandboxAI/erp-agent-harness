@@ -130,16 +130,15 @@ export function createMaterialPreview(options: PreviewOptions, kind: PreviewKind
       const source = new URL(data.url, origin)
       const local = source.origin === origin && /^\/api\/files\/local\/[\w.-]+$/u.test(source.pathname) && !source.search
       if (source.username || source.password || source.hash || (!local && !storage.has(source.origin))) throw new PreviewError(502)
-      const bytes = await readSource(fetcher, source, size, inputLimit, extension, signal)
       let output: Uint8Array
       let contentType: string
       if (kind === 'excel') {
-        output = bytes
+        output = await readSource(fetcher, source, size, inputLimit, extension, signal)
         contentType = extension === 'xlsx'
           ? 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
           : 'application/vnd.ms-excel'
       } else if (extension === 'pdf') {
-        output = bytes
+        output = await readSource(fetcher, source, size, inputLimit, extension, signal)
         contentType = 'application/pdf'
       } else {
         const convert = options.office()

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { OfficeToPdfGeneration, OfficeToPdfKey, type OfficeToPdfRequest, type OfficeToPdfResult } from '@deepseek-ai/dsh-office-to-pdf'
+import { OfficeToPdfGeneration, OfficeToPdfKey, type OfficeToPdfRequest } from '@deepseek-ai/dsh-office-to-pdf'
 import { createMaterialPreview } from '../src/material-preview.ts'
 
 const fileId = '0190f4c0-0000-7000-8000-000000000001'
@@ -37,20 +37,24 @@ describe('personal library PDF preview', () => {
       expect.objectContaining({ redirect: 'error', credentials: 'omit' }))
   })
 
-  it('converts an authorized Office original through the shared converter', async () => {
-    const convert = vi.fn<(request: OfficeToPdfRequest, signal: AbortSignal) => Promise<OfficeToPdfResult>>().mockResolvedValue({
-      pdf, missingFonts: [], cacheKey: OfficeToPdfKey('cache'), generation: OfficeToPdfGeneration('generation'),
+  it('downloads an Office original only once, after converter admission', async () => {
+    const fetcher = vi.fn(async () => new Response(docx))
+    const convert = vi.fn(async ({ extension, source }: OfficeToPdfRequest, signal: AbortSignal) => {
+      expect(fetcher).not.toHaveBeenCalled()
+      expect(extension).toBe('docx')
+      expect(source.bytes).toBe(docx.byteLength)
+      expect(await source.read(signal, docx.byteLength)).toEqual({ bytes: docx, version: source.version })
+      return { pdf, missingFonts: [], cacheKey: OfficeToPdfKey('cache'), generation: OfficeToPdfGeneration('generation') }
     })
     const preview = createMaterialPreview({
       apiOrigin: 'https://erp.example.com', authorize: async () => ticket('plan.docx', docx.byteLength),
-      office: () => convert, fetcher: async () => new Response(docx),
+      office: () => convert, fetcher,
     })
     const response = await preview(request())
     expect(response.status).toBe(200)
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(pdf)
     expect(convert).toHaveBeenCalledOnce()
-    const source = convert.mock.calls[0]?.[0]
-    expect(source?.extension).toBe('docx')
-    expect(source?.source.bytes).toBe(docx.byteLength)
+    expect(fetcher).toHaveBeenCalledOnce()
   })
 
   it('returns authorized XLSX bytes unchanged for the DSH spreadsheet renderer', async () => {
@@ -124,6 +128,60 @@ describe('personal library PDF preview', () => {
       office: () => undefined, fetcher })
     expect((await preview(request())).status).toBe(404)
     expect(fetcher).not.toHaveBeenCalled()
+  })
+
+  it('does not follow an approved storage response to a different origin', async () => {
+    const fetcher = vi.fn(async () => new Response(null, {
+      status: 302, headers: { location: 'https://other.example.com/file.pdf' },
+    }))
+    const preview = createMaterialPreview({ apiOrigin: 'https://erp.example.com',
+      storageOrigins: 'https://oss.example.com',
+      authorize: async () => ticket('notes.pdf', pdf.byteLength, 'https://oss.example.com/object?signature=private'),
+      office: () => undefined, fetcher })
+    const response = await preview(request())
+    expect(response.status).toBe(502)
+    expect(await response.text()).toBe('')
+    expect(response.headers.has('location')).toBe(false)
+    expect(fetcher).toHaveBeenCalledExactlyOnceWith(new URL('https://oss.example.com/object?signature=private'),
+      expect.objectContaining({ redirect: 'error', credentials: 'omit' }))
+  })
+
+  it.each(['<html>not a PDF</html>', '%PDF-1.7\nbut longer than the ticket'])('rejects invalid original bytes: %s', async (value) => {
+    const bytes = new TextEncoder().encode(value)
+    const preview = createMaterialPreview({ apiOrigin: 'https://erp.example.com',
+      authorize: async () => ticket('notes.pdf', value.startsWith('%PDF') ? pdf.byteLength : bytes.byteLength),
+      office: () => undefined, fetcher: async () => new Response(bytes) })
+    const response = await preview(request())
+    expect(response.status).toBe(422)
+    expect(await response.text()).toBe('')
+  })
+
+  it('aborts the original read while conversion is pending', async () => {
+    const started = Promise.withResolvers<undefined>()
+    const controller = new AbortController()
+    const cancel = new DOMException('Preview closed', 'AbortError')
+    const fetcher: typeof fetch = async (_url, init) => {
+      const signal = init?.signal
+      if (!signal) throw new Error('Missing preview lifetime')
+      return new Response(new ReadableStream({
+        start(stream) {
+          signal.addEventListener('abort', () => { stream.error(signal.reason) }, { once: true })
+          started.resolve(undefined)
+        },
+      }))
+    }
+    const preview = createMaterialPreview({ apiOrigin: 'https://erp.example.com',
+      authorize: async () => ticket('plan.docx', docx.byteLength), fetcher,
+      office: () => async ({ source }, signal) => {
+        await source.read(signal, docx.byteLength)
+        throw new Error('An aborted document must not reach conversion')
+      },
+    })
+    const pending = preview(new Request(request(), { signal: controller.signal }))
+    await started.promise
+    const rejected = expect(pending).rejects.toBe(cancel)
+    controller.abort(cancel)
+    await rejected
   })
 
   it('delivers PDF output from a separately allowed HTTPS storage origin', async () => {
