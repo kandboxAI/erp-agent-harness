@@ -14,6 +14,7 @@ const prefix = '/api/erp/material-library'
 const uuid = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/iu
 const sha256Re = /^[\da-f]{64}$/iu
 const maxBytes = 20 * 1024 * 1024
+const baseNameCacheTtlMs = 60_000
 
 type DeliveryCoordinate = { readonly sessionId: SessionId; readonly seq: SessionSeq; readonly index: number }
 
@@ -60,6 +61,29 @@ function normalizeHttpUrl(value: unknown, apiOrigin: string): string | null {
  */
 export function registerMaterialLibrary(ctx: Context, tools: ErpDesktopTools): void {
   const deliveryState = createDeliveryStateStore(tools.apiOrigin)
+  let authGeneration = 0
+  const authorizedBaseNames = new Map<string, { readonly name: string; readonly expiresAt: number }>()
+  const recordAuthorizedBases = (rawBody: string, generation: number): void => {
+    if (generation !== authGeneration) return
+    try {
+      const parsed = JSON.parse(rawBody) as { code?: number; data?: { id?: unknown; knowledge_base_name?: unknown }[] }
+      if (parsed.code !== 0 || !Array.isArray(parsed.data)) return
+      const expiresAt = Date.now() + baseNameCacheTtlMs
+      authorizedBaseNames.clear()
+      for (const item of parsed.data) {
+        if (typeof item.id === 'string' && uuid.test(item.id)
+          && typeof item.knowledge_base_name === 'string' && item.knowledge_base_name.trim()) {
+          authorizedBaseNames.set(item.id, { name: item.knowledge_base_name, expiresAt })
+        }
+      }
+    } catch (_error) {
+      // Ignore non-JSON payloads when warming the base-name lookup cache.
+    }
+  }
+  ctx.effect(() => tools.onAuthInvalidated(() => {
+    authGeneration += 1
+    authorizedBaseNames.clear()
+  }), 'erp-material-library: clear caches on account change')
   registerCollaborationSync(ctx, tools, prefix)
   ctx.inject(['connection'], (scope) => {
     scope.effect(() => scope.connection.fetch.register({
@@ -123,6 +147,7 @@ export function registerMaterialLibrary(ctx: Context, tools: ErpDesktopTools): v
             const converter = scope.get('officeToPdf')
             return converter?.convert.bind(converter)
           },
+          cacheGeneration: () => authGeneration,
         }, kind),
       }), 'erp-material-library: ' + action)
     }
@@ -134,19 +159,25 @@ export function registerMaterialLibrary(ctx: Context, tools: ErpDesktopTools): v
           if (typeof id !== 'string' || !uuid.test(id)) {
             return new Response(null, { status: 422 })
           }
-          // Resolve the name again through the authenticated catalog. The renderer cannot choose a disk path.
-          const reply = await tools.request({
-            kind: 'material-library', path: '/api/knowledge/material-library/bases', body: '{}',
-          }, request.signal)
-          if (reply.error || reply.status !== 200 || reply.body === undefined) {
-            return new Response(null, { status: reply.status === 401 || reply.status === 403 ? reply.status : 502 })
+          const cached = authorizedBaseNames.get(id)
+          let baseName = cached !== undefined && Date.now() < cached.expiresAt ? cached.name : undefined
+          if (baseName === undefined) {
+            const generation = authGeneration
+            // Resolve the name through the authenticated catalog when not warmed by a recent /bases read.
+            const reply = await tools.request({
+              kind: 'material-library', path: '/api/knowledge/material-library/bases', body: '{}',
+            }, request.signal)
+            if (reply.error || reply.status !== 200 || reply.body === undefined) {
+              return new Response(null, { status: reply.status === 401 || reply.status === 403 ? reply.status : 502 })
+            }
+            recordAuthorizedBases(reply.body, generation)
+            const result = JSON.parse(reply.body) as { code: number; data?: { id: string; knowledge_base_name: string }[] }
+            if (result.code !== 0 || !Array.isArray(result.data)) return new Response(null, { status: 502 })
+            baseName = result.data.find(item => item.id === id)?.knowledge_base_name
           }
-          const result = JSON.parse(reply.body) as { code: number; data?: { id: string; knowledge_base_name: string }[] }
-          if (result.code !== 0 || !Array.isArray(result.data)) return new Response(null, { status: 502 })
-          const base = result.data.find(item => item.id === id)
-          if (!base?.knowledge_base_name) return new Response(null, { status: 403 })
+          if (!baseName) return new Response(null, { status: 403 })
           // Folder names can repeat across organizations. Keep the library id as the parent.
-          const path = collaborationWorkspacePath(id, base.knowledge_base_name)
+          const path = collaborationWorkspacePath(id, baseName)
           request.signal.throwIfAborted()
           await mkdir(path, { recursive: true })
           return response({ path })
@@ -158,6 +189,25 @@ export function registerMaterialLibrary(ctx: Context, tools: ErpDesktopTools): v
     }), 'erp-material-library: collaboration workspace')
   })
   ctx.inject(['connection', 'sessionQuery', 'workspaceFiles', 'sandboxPolicy'], (scope) => {
+    type CachedSessionDeliveries = {
+      readonly createdAt: number
+      readonly cwd: string | undefined
+      readonly live: boolean
+      readonly items: readonly {
+        readonly sessionId: SessionId
+        readonly seq: SessionSeq
+        readonly index: number
+        readonly name: string
+        readonly time: number
+        readonly pathKey: string
+      }[]
+    }
+    const localDeliveriesCache = new Map<SessionId, CachedSessionDeliveries>()
+    scope.effect(() => scope.on('session/event', (session, event) => {
+      if ((event.type as string) === 'deliverables/presented') localDeliveriesCache.delete(session.id)
+    }), 'erp-material-library: invalidate local deliveries cache on new deliverable')
+    scope.effect(() => () => { localDeliveriesCache.clear() }, 'erp-material-library: clear local deliveries cache')
+
     async function readDeliveryBytes(coord: DeliveryCoordinate, signal: AbortSignal): Promise<{
       readonly name: string
       readonly data: Uint8Array
@@ -181,7 +231,7 @@ export function registerMaterialLibrary(ctx: Context, tools: ErpDesktopTools): v
 
     for (const action of [
       'local', 'resolve-local', 'mine', 'folder', 'save', 'match-personal', 'replace-personal', 'download', 'delete', 'delete-shared', 'preview-file', 'write-markdown',
-      'bases', 'shared', 'shared-image-link', 'contribute', 'match-documents', 'revise', 'read',
+      'bases', 'shared', 'find-shared', 'shared-image-link', 'contribute', 'match-documents', 'revise', 'read',
       'create-shared-markdown', 'edit-shared-markdown', 'save-shared-markdown',
       'collaboration-sessions', 'collaboration-events', 'collaboration-create', 'collaboration-send', 'collaboration-participants', 'collaboration-run',
     ] as const) {
@@ -192,14 +242,38 @@ export function registerMaterialLibrary(ctx: Context, tools: ErpDesktopTools): v
             if (action === 'local') {
               const sessions = (await scope.sessionQuery.listSessions(request.signal))
                 .filter(item => item.formatStatus !== 'migration-required').slice(0, 24)
-              const groups = await Promise.allSettled(sessions.map(async ({ header }) => {
+              const activeIds = new Set(sessions.map(item => item.header.id))
+              for (const cachedId of localDeliveriesCache.keys()) {
+                if (!activeIds.has(cachedId)) localDeliveriesCache.delete(cachedId)
+              }
+              const groups = await Promise.allSettled(sessions.map(async ({ header, live }) => {
+                const cached = localDeliveriesCache.get(header.id)
+                if (cached !== undefined && cached.createdAt === header.createdAt && cached.cwd === header.cwd && cached.live === live) {
+                  return cached.items
+                }
                 const snapshot = await scope.sessionQuery.readSession(header.id)
-                return snapshot.events.flatMap(event => delivered(event).flatMap((file, index) => file.path ? [{
-                  sessionId: header.id, seq: event.seq, index, name: nameOf(file.path), time: event.time,
-                }] : []))
+                const sourceRoot = snapshot.session.cwd ?? scope.sandboxPolicy.workspaceRoot
+                const items = snapshot.events.flatMap(event => delivered(event).flatMap((file, index) => {
+                  if (!file.path) return []
+                  const abs = isAbsolute(file.path) ? resolve(file.path) : resolve(sourceRoot, file.path)
+                  const pathKey = process.platform === 'win32' ? abs.toLowerCase() : abs
+                  return [{
+                    sessionId: header.id, seq: event.seq, index, name: nameOf(file.path), time: event.time, pathKey,
+                  }]
+                }))
+                localDeliveriesCache.set(header.id, { createdAt: header.createdAt, cwd: header.cwd, live, items })
+                return items
               }))
+              const seenPaths = new Set<string>()
               const files = groups.flatMap(group => group.status === 'fulfilled' ? group.value : [])
-                .sort((left, right) => right.time - left.time).slice(0, 120)
+                .sort((left, right) => right.time - left.time)
+                .filter((file) => {
+                  if (seenPaths.has(file.pathKey)) return false
+                  seenPaths.add(file.pathKey)
+                  return true
+                })
+                .slice(0, 120)
+                .map(({ pathKey: _pathKey, ...file }) => file)
               const sessionIds = [...new Set(files.map(file => file.sessionId))]
               const titles = await scope.sessionQuery.readTitleSnapshots(sessionIds, request.signal)
               const titleBySession = new Map(titles.flatMap(result => result.status === 'fulfilled'
@@ -330,9 +404,13 @@ export function registerMaterialLibrary(ctx: Context, tools: ErpDesktopTools): v
                 ])
                 return { local_content_sha256: sha256, recorded_upload: recorded }
               }))
+            const basesGeneration = action === 'bases' ? authGeneration : -1
             const reply = await tools.request({ kind: 'material-library', path: '/api/knowledge/material-library/' + action, body }, request.signal)
             if (reply.error || reply.status === undefined || reply.body === undefined) {
               return Response.json({ message: reply.error ?? '未收到 ERP 确认' }, { status: 502 })
+            }
+            if (action === 'bases' && reply.status === 200) {
+              recordAuthorizedBases(reply.body, basesGeneration)
             }
             if (action === 'match-documents' && localMetaPromise !== undefined && reply.status === 200) {
               try {

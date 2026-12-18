@@ -9,6 +9,8 @@ kind: "package-reference"
 
 ## 概述
 
+外部会话的本地文件不存在时，可通过 `sidebar.right.tab.document.missing` 显示其他来源的预览。其他读取错误保留原提示。
+
 在右侧 Sidebar 预览文件，并切换已注册的渲染器。Markdown 和代码支持分页文本；PDF、HTML、常见图片和表格接收完整字节；未知扩展名使用纯文本。Word 与 PowerPoint 文档在本地转换为 PDF；表格在浏览器内打开。tab 提供文件状态、渲染器选择、换行以及自动或手动重新载入。插件可在头部和不支持预览的空态中添加本地打开控件。
 
 ## 目录

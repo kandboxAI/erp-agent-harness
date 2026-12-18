@@ -66,6 +66,12 @@ describe('Workspace Files Session scope lookup', () => {
       await expect(lookup.resolve(missingId)).resolves.toBeUndefined()
       expect(stat.mock.calls.map(([id]) => id)).toEqual([coldId, fallbackId, missingId])
 
+      const shared = SessionId('external')
+      ctx.on('workspace-files/resolve-scope', (id, next) => id === shared
+        ? Promise.resolve({ sessionId: id, workspaceRoot: liveRoot }) : next())
+      await expect(lookup.resolve(shared)).resolves.toEqual({ sessionId: shared, workspaceRoot: liveRoot })
+      await expect(lookup.resolve(coldId)).resolves.toEqual({ sessionId: coldId, workspaceRoot: coldRoot })
+
       await workspaceFiles.dispose()
       expect(ctx.typert.lookups.get('workspaceFileScope')).toBeUndefined()
     } finally {

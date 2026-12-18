@@ -33,6 +33,65 @@ export async function materialRequest<T>(action: string, body: object, signal?: 
   return reply.data as T
 }
 
+const BASES_CACHE_TTL_MS = 30_000
+
+let basesInFlight: { readonly promise: Promise<readonly unknown[]>; readonly fetcher: typeof fetch } | undefined
+let basesCache: { readonly data: readonly unknown[]; readonly fetcher: typeof fetch; readonly expiresAt: number } | undefined
+
+/** Clear any shared knowledge bases cache or in-flight request (e.g. on account switch or explicit refresh). */
+export function invalidateMaterialBasesCache(): void {
+  basesInFlight = undefined
+  basesCache = undefined
+}
+
+/**
+ * Fetch authorized shared knowledge bases with short-lived caching and in-flight deduplication
+ * so the collaboration sidebar and the knowledge library reuse one recent ERP round-trip.
+ * @param options - Optional force refresh flag and caller abort signal.
+ * @returns The list of active authorized bases.
+ */
+export async function requestMaterialBases<T>(options?: {
+  readonly force?: boolean
+  readonly signal?: AbortSignal
+}): Promise<readonly T[]> {
+  const signal = options?.signal
+  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
+  const force = options?.force === true
+  const currentFetch = globalThis.fetch
+  if (!force && basesCache !== undefined && basesCache.fetcher === currentFetch && Date.now() < basesCache.expiresAt) {
+    return basesCache.data as readonly T[]
+  }
+  let entry = force ? undefined : basesInFlight
+  if (entry === undefined || entry.fetcher !== currentFetch) {
+    const promise = materialRequest<readonly unknown[]>('bases', {}).then((data) => {
+      if (globalThis.fetch === currentFetch) {
+        basesCache = { data, fetcher: currentFetch, expiresAt: Date.now() + BASES_CACHE_TTL_MS }
+      }
+      return data
+    }).finally(() => {
+      if (basesInFlight?.promise === promise) basesInFlight = undefined
+    })
+    entry = { promise, fetcher: currentFetch }
+    basesInFlight = entry
+  }
+  const pending = entry.promise
+  if (signal === undefined) return pending as Promise<readonly T[]>
+  return new Promise<readonly T[]>((resolve, reject) => {
+    const onAbort = (): void => { reject(new DOMException('Aborted', 'AbortError')) }
+    signal.addEventListener('abort', onAbort, { once: true })
+    pending.then(
+      (data) => {
+        signal.removeEventListener('abort', onAbort)
+        if (!signal.aborted) resolve(data as readonly T[])
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', onAbort)
+        if (!signal.aborted) reject(error)
+      },
+    )
+  })
+}
+
 /** Fetch PDF bytes for one authorized personal or shared library document.
  * @param selection - Personal attachment or shared document identity.
  * @param signal - The open preview lifetime.

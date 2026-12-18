@@ -42,8 +42,10 @@ async function answerApproval(
   next: ClientApprovalNext,
   registerPendingInteraction: PendingInteractionPublisher<PendingApproval>,
 ): Promise<ClientApprovalOutcome> {
-  const sessionId = ctx.sessions.scopeOf(owner)
-  if (sessionId === undefined) return next()
+  const ownerSessionId = ctx.sessions.scopeOf(owner)
+  if (ownerSessionId === undefined) return next()
+  // 共享会话展示卡片，本地执行会话继续处理请求。
+  const sessionId = ctx.sessions.externalOwnerOf?.(ownerSessionId) ?? ownerSessionId
   const pending = new PendingApproval(sessionId, {
     toolName: request.toolName,
     ...(request.callId === undefined

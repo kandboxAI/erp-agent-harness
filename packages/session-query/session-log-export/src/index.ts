@@ -44,6 +44,21 @@ export const inject = ['commands', 'connection']
 
 export { SESSION_LOG_EXPORT_PATH } from './routes.ts'
 
+declare module '@deepseek-ai/cordis' {
+  interface Events {
+    /**
+     * Resolve a session log export request before falling back to local persistence.
+     * @mode waterfall
+     * @param input - Requested export format, target Session ID, and incoming HTTP request.
+     * @param next - Continues to the default local persistence exporter.
+     */
+    'session-log-export/resolve'(
+      input: { readonly format: 'zip' | 'markdown'; readonly sessionId: SessionId; readonly request: Request },
+      next: () => Promise<Response>,
+    ): Promise<Response>
+  }
+}
+
 /** Session-log archive policy. */
 export interface Config {
   /** DEFLATE level for each ZIP entry. @default 6 */
@@ -134,29 +149,31 @@ async function sessionMarkdownResponse(ctx: Context, request: Request): Promise<
   if (sessionIdValue === null || sessionIdValue.length === 0) {
     return new Response('missing or invalid sessionId query parameter', { status: 400 })
   }
-  const sessionQuery = ctx.get('sessionQuery')
-  if (sessionQuery === undefined) {
-    return new Response('session markdown export is unavailable: missing session-query service', { status: 500 })
-  }
   const sessionId = brandString<SessionId>(sessionIdValue)
-  try {
-    request.signal.throwIfAborted()
-    const snapshot = await sessionQuery.readSession(sessionId)
-    request.signal.throwIfAborted()
-    const metadata = await ctx.get('sessionPersistence')?.stat(sessionId, { signal: request.signal })
-    request.signal.throwIfAborted()
-    return new Response(formatSessionMarkdown(snapshot.events, metadata?.location?.path), {
-      headers: { 'content-type': 'text/markdown; charset=utf-8' },
-    })
-  } catch (error: unknown) {
-    request.signal.throwIfAborted()
-    // Absence is session-query's decision: match its stable error code rather
-    // than adding a Host value dependency on the session-query error class.
-    if (isSessionNotFound(error)) return new Response('session not found', { status: 404 })
-    // Every other failure stays opaque: the message may carry absolute host
-    // paths into the browser toast.
-    return new Response('session markdown export failed to read the stored log', { status: 500 })
-  }
+  return ctx.waterfall('session-log-export/resolve', { format: 'markdown', sessionId, request }, async () => {
+    const sessionQuery = ctx.get('sessionQuery')
+    if (sessionQuery === undefined) {
+      return new Response('session markdown export is unavailable: missing session-query service', { status: 500 })
+    }
+    try {
+      request.signal.throwIfAborted()
+      const snapshot = await sessionQuery.readSession(sessionId)
+      request.signal.throwIfAborted()
+      const metadata = await ctx.get('sessionPersistence')?.stat(sessionId, { signal: request.signal })
+      request.signal.throwIfAborted()
+      return new Response(formatSessionMarkdown(snapshot.events, metadata?.location?.path), {
+        headers: { 'content-type': 'text/markdown; charset=utf-8' },
+      })
+    } catch (error: unknown) {
+      request.signal.throwIfAborted()
+      // Absence is session-query's decision: match its stable error code rather
+      // than adding a Host value dependency on the session-query error class.
+      if (isSessionNotFound(error)) return new Response('session not found', { status: 404 })
+      // Every other failure stays opaque: the message may carry absolute host
+      // paths into the browser toast.
+      return new Response('session markdown export failed to read the stored log', { status: 500 })
+    }
+  })
 }
 
 /**
@@ -184,51 +201,53 @@ async function sessionLogExportResponse(
     return new Response('missing or invalid sessionId query parameter', { status: 400 })
   }
   const sessionId = brandString<SessionId>(sessionIdValue)
-  const deps = sessionLogExportDeps(ctx)
-  if (deps.sessionQuery === undefined
-    || deps.sessionPersistence === undefined
-    || deps.attachments === undefined) {
-    return new Response(
-      'session log export is unavailable: missing session-query, session-persistence, or attachments service',
-      { status: 500 },
-    )
-  }
-  const ready: SessionLogExportReady = {
-    sessionQuery: deps.sessionQuery,
-    sessionPersistence: deps.sessionPersistence,
-    attachments: deps.attachments,
-    sessions: deps.sessions,
-  }
-  let rootContent: string | undefined
-  try {
-    await flushLiveSessionLog(deps, sessionId, request.signal)
-    rootContent = await readSessionLogText(deps.sessionPersistence, sessionId, request.signal)
-    request.signal.throwIfAborted()
-  } catch {
-    request.signal.throwIfAborted()
-    // Root preparation failure (flush, open, or read): answer 500 without
-    // echoing the error, which may carry absolute host paths into the
-    // browser error bar.
-    return new Response('session log export failed to read the stored log', { status: 500 })
-  }
-  if (rootContent === undefined) {
-    return new Response('session not found', { status: 404 })
-  }
-  const response = new Response(
-    streamSessionLogZip(
-      ready,
-      rootContent,
-      sessionId,
-      descendantsValue === 'true',
-      compressionLevel,
-      request.signal,
-    ),
-    {
-      headers: {
-        'content-type': 'application/zip',
-        'content-disposition': `attachment; filename="${sessionLogZipFilename(sessionId)}"`,
+  return ctx.waterfall('session-log-export/resolve', { format: 'zip', sessionId, request }, async () => {
+    const deps = sessionLogExportDeps(ctx)
+    if (deps.sessionQuery === undefined
+      || deps.sessionPersistence === undefined
+      || deps.attachments === undefined) {
+      return new Response(
+        'session log export is unavailable: missing session-query, session-persistence, or attachments service',
+        { status: 500 },
+      )
+    }
+    const ready: SessionLogExportReady = {
+      sessionQuery: deps.sessionQuery,
+      sessionPersistence: deps.sessionPersistence,
+      attachments: deps.attachments,
+      sessions: deps.sessions,
+    }
+    let rootContent: string | undefined
+    try {
+      await flushLiveSessionLog(deps, sessionId, request.signal)
+      rootContent = await readSessionLogText(deps.sessionPersistence, sessionId, request.signal)
+      request.signal.throwIfAborted()
+    } catch {
+      request.signal.throwIfAborted()
+      // Root preparation failure (flush, open, or read): answer 500 without
+      // echoing the error, which may carry absolute host paths into the
+      // browser error bar.
+      return new Response('session log export failed to read the stored log', { status: 500 })
+    }
+    if (rootContent === undefined) {
+      return new Response('session not found', { status: 404 })
+    }
+    const response = new Response(
+      streamSessionLogZip(
+        ready,
+        rootContent,
+        sessionId,
+        descendantsValue === 'true',
+        compressionLevel,
+        request.signal,
+      ),
+      {
+        headers: {
+          'content-type': 'application/zip',
+          'content-disposition': `attachment; filename="${sessionLogZipFilename(sessionId)}"`,
+        },
       },
-    },
-  )
-  return response
+    )
+    return response
+  })
 }

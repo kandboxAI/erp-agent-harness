@@ -37,6 +37,7 @@ import {
   CollaborationDeliveryBanner,
   type CollaborationDeliveryFace,
 } from './CollaborationDeliveryBanner.tsx'
+import { SharedFilePreview } from './SharedFilePreview.tsx'
 import { sharedNativeSessions } from './shared-native-session.ts'
 import { createMaterialAddToChat } from './material-add-to-chat.ts'
 
@@ -117,12 +118,11 @@ export function apply(ctx: ClientContext): void {
           base_id: baseId, session_id: sessionId,
         }, signal)
         signal.throwIfAborted()
-        notifyRefresh(baseId)
         return shared.open({
           id: bound.id,
           title: bound.title || t('sharedChatTitle'),
           knowledge_base_id: baseId,
-        }, sessionId)
+        }, sessionId, { initialEmpty: true, cwd: path })
       }
       const startSharedSession = async (baseId: string): Promise<void> => {
         const signal = workspace.layout.beginNavigation()
@@ -140,6 +140,10 @@ export function apply(ctx: ClientContext): void {
         t,
       })
       if (onPreviewInvalidated) workspace.effect(() => onPreviewInvalidated(shared.invalidate), 'erp shared chat account changes')
+      workspace.slots.inject('sidebar.right.tab.document.missing', () => workspace.slots.register({
+        name: 'sidebar.right.tab.document.missing', key: 'external', locale: NS,
+        inject: sessionId => ({ baseId: shared.baseId(sessionId), onAccountChange: onPreviewInvalidated }),
+      }, SharedFilePreview))
       workspace.slots.inject('conversation.session.header.actions', () => workspace.slots.register({
         name: 'conversation.session.header.actions', id: 'erp-shared-chat-participants', order: 5, locale: NS,
         inject: (): SharedChatParticipantsFace => ({ shared, onAccountChange: onPreviewInvalidated }),

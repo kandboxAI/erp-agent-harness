@@ -46,6 +46,10 @@ export interface ExternalSessionLiveSnapshot {
 
 export interface ExternalSessionSource {
   readonly title: string
+  /** True when the external Session was just created empty and has no remote history yet. */
+  readonly initialBlank?: boolean
+  /** Fixed workspace directory path owned by the external Session when known up front. */
+  readonly cwd?: string
   readonly zipExportRoute?: string
   readonly markdownExportRoute?: string
   read(range: { before?: number; after?: number }, signal: AbortSignal): Promise<RemoteResult<{

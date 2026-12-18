@@ -162,46 +162,55 @@ export function registerKnowledgeReferences(ctx: Context): boolean {
       return optionsOf(await response.json())
     }
     const source: InputTriggerSource = {
-      trigger: '@', name: 'knowledge', showGroupTitle: false,
-      async candidates(session, { query, quoted, signal }) {
-        if (quoted === true || !query.startsWith('kb:')) return []
+      trigger: '@', name: 'knowledge', order: 1, showGroupTitle: false,
+      async candidates(session, { query, quoted, drilled, signal }) {
+        if (quoted === true) return []
+        const explicit = query.startsWith('kb:')
+        if (!explicit && (drilled || query.includes('/') || query.includes('\\'))) return []
         const isShared = sessions.isExternal(session.sessionId)
         const targetId = sessions.externalExecutionSessionId?.(session.sessionId) ?? session.sessionId
-        const term = query.slice(3)
+        const term = explicit ? query.slice(3) : query
         const cacheKey = `${targetId}:${isShared ? '0' : '1'}`
-        const cached = snapshots.get(cacheKey)
-        if (cached !== undefined && cached.expiresAt > Date.now()) {
-          return toRows(filterLocally(cached.options, term))
-        }
-        if (cached !== undefined) snapshots.delete(cacheKey)
-        if (term === '') {
-          let pending = inFlightEmpty.get(cacheKey)
-          if (pending === undefined) {
-            pending = fetchOptions(targetId, isShared, '').then((options) => {
-              if (options.bases.length < FULL_SNAPSHOT_LIMIT && options.documents.length < FULL_SNAPSHOT_LIMIT) {
-                snapshots.set(cacheKey, { expiresAt: Date.now() + SNAPSHOT_TTL_MS, options })
-              }
-              return options
-            }).finally(() => {
-              if (inFlightEmpty.get(cacheKey) === pending) inFlightEmpty.delete(cacheKey)
-            })
-            inFlightEmpty.set(cacheKey, pending)
+        const load = async (): Promise<KnowledgeOptions> => {
+          const cached = snapshots.get(cacheKey)
+          if (cached !== undefined && cached.expiresAt > Date.now()) {
+            return filterLocally(cached.options, term)
           }
-          const options = await pending
-          if (signal.aborted) return []
-          return toRows(options)
-        }
-        const pendingEmpty = inFlightEmpty.get(cacheKey)
-        if (pendingEmpty !== undefined) {
-          const options = await pendingEmpty.catch(() => undefined)
-          if (signal.aborted) return []
-          if (options !== undefined && options.bases.length < FULL_SNAPSHOT_LIMIT && options.documents.length < FULL_SNAPSHOT_LIMIT) {
-            return toRows(filterLocally(options, term))
+          if (cached !== undefined) snapshots.delete(cacheKey)
+          if (term === '') {
+            let pending = inFlightEmpty.get(cacheKey)
+            if (pending === undefined) {
+              pending = fetchOptions(targetId, isShared, '').then((options) => {
+                if (options.bases.length < FULL_SNAPSHOT_LIMIT && options.documents.length < FULL_SNAPSHOT_LIMIT) {
+                  snapshots.set(cacheKey, { expiresAt: Date.now() + SNAPSHOT_TTL_MS, options })
+                }
+                return options
+              }).finally(() => {
+                if (inFlightEmpty.get(cacheKey) === pending) inFlightEmpty.delete(cacheKey)
+              })
+              inFlightEmpty.set(cacheKey, pending)
+            }
+            const options = await pending
+            if (signal.aborted) return { bases: [], documents: [] }
+            return options
           }
+          const pendingEmpty = inFlightEmpty.get(cacheKey)
+          if (pendingEmpty !== undefined) {
+            const options = await pendingEmpty.catch(() => undefined)
+            if (signal.aborted) return { bases: [], documents: [] }
+            if (options !== undefined && options.bases.length < FULL_SNAPSHOT_LIMIT && options.documents.length < FULL_SNAPSHOT_LIMIT) {
+              return filterLocally(options, term)
+            }
+          }
+          if (!await delay(SEARCH_DEBOUNCE_MS, signal)) return { bases: [], documents: [] }
+          return fetchOptions(targetId, isShared, term, signal)
         }
-        if (!await delay(SEARCH_DEBOUNCE_MS, signal)) return []
-        const options = await fetchOptions(targetId, isShared, term, signal)
-        return toRows(options)
+        try {
+          return toRows(await load())
+        } catch (error) {
+          if (explicit || signal.aborted) throw error
+          return []
+        }
       },
       header(_session, { query }) {
         return query.startsWith('kb:') ? [{ label: t('knowledge.searchHint'), value: '', current: true }] : undefined

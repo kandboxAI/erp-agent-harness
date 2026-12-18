@@ -821,6 +821,7 @@ export class Session implements SessionFace {
       ? []
       : resequenceLiveEntries(this.externalLive.tailEntries, liveBaseTurn * EXTERNAL_TURN_SEQ_STRIDE, liveBaseTurn, localSeqs)
     this.externalLocalSeqs = localSeqs
+    if (committed.length > 0 || live.length > 0) this.handleBlank(false)
     this.installWindow([...committed, ...live], this.hasMore)
   }
 

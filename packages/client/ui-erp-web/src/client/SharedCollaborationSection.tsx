@@ -9,13 +9,23 @@ import {
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type { SharedSession } from './shared-chat-resource.ts'
-import { materialRequest } from './material-library-request.ts'
+import {
+  invalidateMaterialBasesCache,
+  materialRequest,
+  requestMaterialBases,
+} from './material-library-request.ts'
 import css from './SharedCollaborationSection.module.css'
 
 export type SharedKnowledgeBase = {
   readonly id: string
   readonly knowledge_base_name: string
+  readonly project_id?: string | null
+  readonly can_contribute?: boolean
   readonly has_collaboration_chats?: boolean
+  readonly collaboration_sessions?: {
+    readonly items: readonly SharedSession[]
+    readonly more: boolean
+  }
 }
 
 type FolderState = {
@@ -114,6 +124,7 @@ export function SharedCollaborationSection({
   }, [])
 
   useEffect(() => onAccountChange?.(() => {
+    invalidateMaterialBasesCache()
     for (const controller of folderControllers.current.values()) controller.abort()
     folderControllers.current.clear()
     setFolders({})
@@ -121,6 +132,7 @@ export function SharedCollaborationSection({
   }), [onAccountChange])
 
   useEffect(() => subscribeRefresh?.((baseId) => {
+    invalidateMaterialBasesCache()
     if (baseId !== undefined) {
       setExpanded(current => ({ ...current, [baseId]: true }))
       if (basesRef.current.some(base => base.id === baseId)) {
@@ -134,13 +146,16 @@ export function SharedCollaborationSection({
   useEffect(() => {
     const controller = new AbortController()
     const isAborted = (): boolean => controller.signal.aborted
-    setBasesStatus('loading')
+    if (basesRef.current.length === 0) setBasesStatus('loading')
     void (async () => {
-      const rows = await materialRequest<SharedKnowledgeBase[]>('bases', {}, controller.signal)
+      const rows = await requestMaterialBases<SharedKnowledgeBase>({
+        force: revision > 0,
+        signal: controller.signal,
+      })
       if (isAborted()) return
       let visible: readonly SharedKnowledgeBase[]
       if (rows.some(row => typeof row.has_collaboration_chats === 'boolean')) {
-        visible = rows.filter(row => row.has_collaboration_chats === true)
+        visible = rows.filter(row => row.project_id || row.has_collaboration_chats === true)
       } else if (rows.length > 0) {
         const page = await materialRequest<{ items: SharedSession[]; more: boolean }>(
           'collaboration-sessions', {}, controller.signal,
@@ -152,11 +167,27 @@ export function SharedCollaborationSection({
       } else {
         visible = []
       }
-      setBases(visible)
+      const sorted = [...visible].sort((a, b) => Number(Boolean(b.project_id)) - Number(Boolean(a.project_id)))
+      setBases(sorted)
       setBasesStatus('ready')
-      for (const base of visible) {
-        if (expandedRef.current[base.id] !== false) void loadFolder(base.id)
+      const bundledFolders: Record<string, FolderState> = {}
+      const missingIds: string[] = []
+      for (const base of sorted) {
+        if (base.collaboration_sessions !== undefined) {
+          bundledFolders[base.id] = {
+            status: 'ready',
+            items: base.collaboration_sessions.items,
+            more: base.collaboration_sessions.more,
+            loadingMore: false,
+          }
+        } else if (expandedRef.current[base.id] !== false) {
+          missingIds.push(base.id)
+        }
       }
+      if (Object.keys(bundledFolders).length > 0) {
+        setFolders(current => ({ ...current, ...bundledFolders }))
+      }
+      for (const baseId of missingIds) void loadFolder(baseId)
     })().catch(() => {
       if (isAborted()) return
       setBasesStatus('error')
@@ -181,7 +212,10 @@ export function SharedCollaborationSection({
     try {
       await startSharedSession(baseId)
       setExpanded(current => ({ ...current, [baseId]: true }))
-      void loadFolder(baseId)
+      const state = folders[baseId]
+      if (state === undefined || state.status === 'idle' || state.status === 'error') {
+        void loadFolder(baseId)
+      }
     } catch {
       // Errors are surfaced or cancelled cleanly without disrupting existing rows.
     } finally {
@@ -199,7 +233,10 @@ export function SharedCollaborationSection({
             className={css.iconButton}
             aria-label={t('libraryRefresh')}
             disabled={basesStatus === 'loading'}
-            onClick={() => { setRevision(value => value + 1) }}
+            onClick={() => {
+              invalidateMaterialBasesCache()
+              setRevision(value => value + 1)
+            }}
           >
             <IconRefreshOutlineRegular size={15} />
           </button>
@@ -212,7 +249,10 @@ export function SharedCollaborationSection({
           <button
             type="button"
             className={css.textButton}
-            onClick={() => { setRevision(value => value + 1) }}
+            onClick={() => {
+              invalidateMaterialBasesCache()
+              setRevision(value => value + 1)
+            }}
           >
             {t('libraryRefresh')}
           </button>
@@ -248,10 +288,11 @@ export function SharedCollaborationSection({
                       <IconUsersOutlineRegular size={15} />
                     </span>
                     <span className={css.folderLabel} title={base.knowledge_base_name}>
+                      {base.project_id && (base.can_contribute ? t('projectPrefix') : t('readOnlyProjectPrefix'))}
                       {base.knowledge_base_name}
                     </span>
                   </button>
-                  <Tooltip label={t('collaborationOpen')} side="right" delayMs={400} portal>
+                  {(!base.project_id || base.can_contribute) && <Tooltip label={t('collaborationOpen')} side="right" delayMs={400} portal>
                     <button
                       type="button"
                       className={css.folderAction}
@@ -264,7 +305,7 @@ export function SharedCollaborationSection({
                     >
                       <IconNewChatOutlineRegular size={15} />
                     </button>
-                  </Tooltip>
+                  </Tooltip>}
                 </div>
 
                 {isOpen && (

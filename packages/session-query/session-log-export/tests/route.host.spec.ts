@@ -35,6 +35,7 @@ function readHandle(id: string): SessionHandle {
 }
 
 async function mounted(withServices: boolean): Promise<{
+  readonly ctx: Context
   readonly connection: HostConnectionService
   readonly dispose: () => Promise<void>
 }> {
@@ -55,7 +56,7 @@ async function mounted(withServices: boolean): Promise<{
   const connection = new HostConnectionService(ctx, [], {} as BrowserAuth)
   const fiber = ctx.plugin({ inject: [...inject], apply })
   await fiber
-  return { connection, dispose: () => fiber.dispose() }
+  return { ctx, connection, dispose: () => fiber.dispose() }
 }
 
 describe('Session log export Fetch route', () => {
@@ -103,5 +104,25 @@ describe('Session log export Fetch route', () => {
     for (const compressionLevel of [-1, 10, 1.5]) {
       expect(() => Config({ compressionLevel } as never)).toThrow()
     }
+  })
+
+  it('delegates to session-log-export/resolve before reading local persistence', async () => {
+    const { ctx, connection, dispose } = await mounted(false)
+    const off = ctx.on('session-log-export/resolve', async ({ format, sessionId }, next) => {
+      if (format === 'zip' && sessionId === sid('erp-shared-1')) {
+        return new Response(new Uint8Array([80, 75, 3, 4]), {
+          headers: { 'content-type': 'application/zip' },
+        })
+      }
+      return next()
+    })
+    const shared = connection.createSharedFetchHandler('/api')
+    const hit = await shared.fetch(new Request(
+      `http://host${SESSION_LOG_EXPORT_PATH}?sessionId=erp-shared-1&includeDescendants=true`,
+    ), connection.browserPeer)
+    expect(hit.status).toBe(200)
+    expect([...new Uint8Array(await hit.arrayBuffer())]).toEqual([80, 75, 3, 4])
+    off()
+    await dispose()
   })
 })

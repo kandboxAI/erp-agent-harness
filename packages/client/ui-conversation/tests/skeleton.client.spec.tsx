@@ -131,6 +131,10 @@ function mount(
     overlayTakeover?: boolean
     /** The session list summary's `blank` flag — independent of the snapshot's. */
     summaryBlank?: boolean
+    /** Override the selected session's summary `cwd`. */
+    summaryCwd?: string
+    /** Mark the selected session as browser-registered external (outside Workspace registry). */
+    summaryExternal?: boolean
     /** Drop the session's summary row entirely (a session the list has not caught up with). */
     omitSummaryRow?: boolean
     /** Classify the selected child as a subagent instead of an ordinary fork. */
@@ -159,7 +163,8 @@ function mount(
   }
   const childRow = {
     id: SID, displayTitle: 'Child', parentId: options.nestedSubagent === true ? parent : root,
-    cwd: '/projects/one', running: false, retainedBy: { mainView: 1 }, blank: options.summaryBlank ?? false, updatedAt: 3,
+    cwd: options.summaryCwd ?? '/projects/one', running: false, retainedBy: { mainView: 1 }, blank: options.summaryBlank ?? false, updatedAt: 3,
+    ...(options.summaryExternal === true ? { external: true } : {}),
     ...(options.summaryOrigin === undefined ? {} : { origin: options.summaryOrigin }),
   }
   const listed = options.omitSummaryRow !== true
@@ -934,6 +939,43 @@ describe('ConversationRoot resident composer', () => {
     // choices are only open before the first message.
     expect(b.slotCalls).toContain('conversation.hero.agentPreset')
     expect(b.slotCalls).toContain('conversation.hero.options')
+  })
+
+  it('external blank session shows its fixed cwd folder name and keeps the Hero composer live', () => {
+    const b = mount(
+      sessionSnapshotOf({ blank: true }),
+      [workspace('ordinary')],
+      undefined,
+      {
+        summaryBlank: true,
+        summaryExternal: true,
+        summaryCwd: 'C:\\Users\\demo\\DSH\\Collaboration\\base-1\\共享资料库',
+      },
+    )
+    const chip = b.view.getByRole('button', { name: '共享资料库' }) as HTMLButtonElement
+    expect(chip.disabled).toBe(true)
+    expect(chip.getAttribute('aria-haspopup')).toBeNull()
+    expect(b.slotCalls).not.toContain('conversation.hero.workspace')
+    const box = b.view.getByRole('textbox')
+    expect(box.getAttribute('contenteditable')).toBe('true')
+    expect(box.getAttribute('data-placeholder')).toBe(zh['placeholder.hero'])
+  })
+
+  it('ordinary blank session without an owning workspace stays inert until a workspace is picked', () => {
+    const b = mount(
+      sessionSnapshotOf({ blank: true }),
+      [workspace('other')],
+      undefined,
+      {
+        summaryBlank: true,
+        summaryCwd: '/projects/deleted-folder',
+      },
+    )
+    const chip = b.view.getByRole('button', { name: '选择工作区' }) as HTMLButtonElement
+    expect(chip.disabled).toBe(false)
+    const box = b.view.getByRole('textbox')
+    expect(box.getAttribute('contenteditable')).toBe('false')
+    expect(box.getAttribute('data-placeholder')).toBe(zh['placeholder.workspace'])
   })
 
   it('seats the New Session options after the agent-preset chip, and only for a Session', () => {

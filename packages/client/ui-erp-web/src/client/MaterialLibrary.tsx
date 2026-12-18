@@ -8,7 +8,11 @@ import {
 import type { InjectFace, PropsLocale, PropsRenderFactories, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import { MaterialFileDialog, type MaterialFileSelection } from './MaterialFileDialog.tsx'
 import { CloudUploadIcon, UploadReplaceIcon } from './MaterialLibraryEntry.tsx'
-import { materialRequest as request } from './material-library-request.ts'
+import {
+  invalidateMaterialBasesCache,
+  materialRequest as request,
+  requestMaterialBases,
+} from './material-library-request.ts'
 import css from './MaterialLibrary.module.css'
 
 type Delivery = {
@@ -21,7 +25,7 @@ type Delivery = {
   sourceSessionId?: string
 }
 type Folder = { id: string; folder_name: string }
-type Base = { id: string; knowledge_base_name: string; can_contribute: boolean; is_review_exempt: boolean }
+type Base = { project_id?: string | null; id: string; knowledge_base_name: string; can_contribute: boolean; is_review_exempt: boolean }
 type Item = {
   id: string
   file_name: string
@@ -350,6 +354,7 @@ export function MaterialLibrary(props: InjectFace<MaterialFace> & PropsLocale<'e
   const fail = (error: unknown) => setNotice(error instanceof Error && error.message || t('libraryFailed'))
 
   useEffect(() => onPreviewInvalidated?.(() => {
+    invalidateMaterialBasesCache()
     setFileDialog(undefined)
     setInlinePreview(undefined)
   }), [onPreviewInvalidated])
@@ -379,8 +384,8 @@ export function MaterialLibrary(props: InjectFace<MaterialFace> & PropsLocale<'e
   useEffect(() => {
     const controller = new AbortController()
     const { signal } = controller
-    void request<Base[]>('bases', {}, signal).then((data) => {
-      if (!signal.aborted) setBases(data)
+    void requestMaterialBases<Base>({ force: revision > 0, signal }).then((data) => {
+      if (!signal.aborted) setBases([...data])
     }).catch((error: unknown) => {
       if (signal.aborted) return
       setBases([])
@@ -1012,7 +1017,7 @@ export function MaterialLibrary(props: InjectFace<MaterialFace> & PropsLocale<'e
                 {view === item.id && treeOpen ? <IconChevronDownOutlineRegular size={14} /> : <IconChevronRightOutlineRegular size={14} />}
                 <IconFolderCloseRegular size={15} /><span>{item.knowledge_base_name}</span>
               </button>
-              {startSharedSession && <button type="button" className={`${css.navItem} ${css.sharedChatButton}`}
+              {startSharedSession && (!item.project_id || item.can_contribute) && <button type="button" className={`${css.navItem} ${css.sharedChatButton}`}
                 aria-label={t('collaborationOpen') + ' · ' + item.knowledge_base_name}
                 title={t(openingBaseId === item.id ? 'collaborationOpening' : 'collaborationOpen')}
                 disabled={openingBaseId !== undefined} onClick={() => void openSharedSession(item.id)}>
@@ -1053,7 +1058,7 @@ export function MaterialLibrary(props: InjectFace<MaterialFace> & PropsLocale<'e
             {view === 'mine' && <span className={css.meta}>{t('libraryPrivateCaption')}</span>}
           </div>
           <div className={css.toolbar}>
-            {base && startSharedSession && <button className={css.secondary} type="button" disabled={openingBaseId !== undefined}
+            {base && startSharedSession && (!base.project_id || base.can_contribute) && <button className={css.secondary} type="button" disabled={openingBaseId !== undefined}
               onClick={() => void openSharedSession(base.id)}>
               {t(openingBaseId === base.id ? 'collaborationOpening' : 'collaborationOpen')}
             </button>}

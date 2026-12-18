@@ -97,15 +97,28 @@ export class CommandUiRuntime extends Service implements CommandUiContract {
     this.directory = new CommandDirectory(async (sessionId) => {
       const sessions = this.sessions()
       if (sessions.subagentAddress(sessionId) !== undefined) return []
-      if (sessions.binding(sessionId) === undefined) {
-        throw new Error(`command catalog requires a retained session "${sessionId}"`)
+      let targetId: SessionId | undefined = sessionId
+      if (sessions.isExternal(sessionId)) {
+        targetId = sessions.externalExecutionSessionId?.(sessionId)
+        if (targetId === undefined) {
+          try {
+            targetId = await sessions.ensureExternalExecutionSession?.(sessionId)
+          } catch (_error) {
+            // Read-only or unavailable external execution session: leave client contributions usable.
+            return []
+          }
+        }
+        if (targetId === undefined) return []
       }
-      return sessions.using(sessionId, { source: 'commandCatalog' }, async (reference) => {
+      if (sessions.binding(targetId) === undefined) {
+        throw new Error(`command catalog requires a retained session "${targetId}"`)
+      }
+      return sessions.using(targetId, { source: 'commandCatalog' }, async (reference) => {
         const state = reference.binding.session.getSnapshot()
         if (state.openState !== 'open') {
-          throw state.openError ?? new Error(`session "${sessionId}" is not open`)
+          throw state.openError ?? new Error(`session "${targetId}" is not open`)
         }
-        const result = await ctx.remote.commands.list(sessionId)
+        const result = await ctx.remote.commands.list(targetId)
         if (!result.ok) throw new Error(`command.list failed: ${result.error.code}: ${result.error.message}`)
         return result.value
       })
@@ -120,13 +133,21 @@ export class CommandUiRuntime extends Service implements CommandUiContract {
       matchSpace: (session, token) => this.matchSpace(session, token),
       matchClaim: (session, token, signal) => this.matchClaim(session, token, signal),
       matchEnter: (session, line, signal, envelope) => this.matchEnter(session, line, signal, envelope),
-      warm: (session) => { this.directory.warm(session.sessionId) },
+      warm: (session) => {
+        const sessions = this.sessions()
+        if (sessions.isExternal(session.sessionId) && sessions.externalExecutionSessionId?.(session.sessionId) === undefined) return
+        this.directory.warm(session.sessionId)
+      },
     }), 'command: slash source')
     ctx.remote.$on('commands/change', () => { this.directory.invalidateAll() })
     // A preset switch changes which commands one session's agent resolves and
     // registers nothing globally. Drop that key's old composition before
     // prewarming so a newly opened menu waits for the replacement catalog.
-    ctx.remote.$on('agent-preset/selected', (sessionId) => { this.directory.resetSession(sessionId) })
+    ctx.remote.$on('agent-preset/selected', (sessionId) => {
+      this.directory.resetSession(sessionId)
+      const owner = this.sessions().externalOwnerOf?.(sessionId)
+      if (owner !== undefined) this.directory.resetSession(owner)
+    })
     ctx.on('connection/reset', () => { this.directory.resetConnected() })
   }
 
@@ -420,7 +441,21 @@ export class CommandUiRuntime extends Service implements CommandUiContract {
     line: string,
     attachments: readonly SubmitAttachment[] = [],
   ): Promise<SubmitOutcome> {
-    const result = await this.ctx.remote.commands.execute(session.sessionId, line, attachments)
+    const sessions = this.sessions()
+    let targetId: SessionId | undefined = session.sessionId
+    if (sessions.isExternal(session.sessionId)) {
+      targetId = sessions.externalExecutionSessionId?.(session.sessionId)
+      if (targetId === undefined) {
+        try {
+          targetId = await sessions.ensureExternalExecutionSession?.(session.sessionId)
+        } catch (_error) {
+          // Read-only or unavailable external execution session: report command as unavailable.
+          targetId = undefined
+        }
+      }
+      if (targetId === undefined) return { kind: 'error', text: `unknown or malformed command: ${line}` }
+    }
+    const result = await this.ctx.remote.commands.execute(targetId, line, attachments)
     if (!result.ok) throw new Error(`command.execute failed: ${result.error.code}: ${result.error.message}`)
     if (result.value === undefined) return { kind: 'error', text: `unknown or malformed command: ${line}` }
     this.notifyExecuted(session.sessionId, submittedCommandName(line), result.value.result)

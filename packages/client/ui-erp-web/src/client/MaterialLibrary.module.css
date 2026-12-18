@@ -1,4 +1,4 @@
-.library, .dialog, .fileDialog {
+.library, .dialog, .fileDialog, .sharedPreview {
   --library-text: var(--dsw-alias-label-primary, #253147);
   --library-muted: var(--dsw-alias-label-secondary, #56647a);
   --library-line: var(--dsw-alias-border-l2, #e1e7ef);
@@ -150,6 +150,7 @@
 .fileDialog.documentDialog:not(.embeddedPreview) { width: min(1040px, 100%); }
 .binaryPreview { display: flex; flex-direction: column; height: min(60dvh, 720px); min-width: 0; min-height: 0; }
 .binaryPreview > * { flex: 1; min-width: 0; min-height: 0; }
+.sharedPreview { height: 100%; min-height: 0; overflow: auto; }
 .embeddedPreview { display: grid; grid-template-rows: auto minmax(0, 1fr); width: 100%; height: 100%; min-width: 0; min-height: 0; overflow: hidden; }
 .embeddedHeader { display: flex; align-items: center; gap: 12px; min-width: 0; padding: 10px 14px; border-bottom: 1px solid var(--library-line); }
 .embeddedTitle { flex: 1; min-width: 0; overflow: hidden; margin: 0; font-size: 15px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }

@@ -27,7 +27,7 @@ export function FeedbackDialog({ useFeedbackDialog, ...props }: FeedbackDialogPr
 
 /**
  * @param props - Session review state and explicit draft action.
- * @returns 可操作的复核结果弹窗或复核中状态；需要补充信息、无法判断或无操作时不展示。
+ * @returns 可操作的复核结果弹窗或复核中状态；反馈服务未加载、需要补充信息、无法判断或无操作时不展示。
  */
 export function CompletionNotice({ useFeedbackDialog, watchReview, openReview, t }: CompletionNoticeProps) {
   const target = useFeedbackDialog(value => value)
@@ -35,7 +35,7 @@ export function CompletionNotice({ useFeedbackDialog, watchReview, openReview, t
   useEffect(() => watchReview?.(setNotice), [watchReview])
   const key = notice?.kind === 'checking' ? 'reviewChecking' : notice?.kind === 'failed' ? 'reviewFailed'
     : notice?.kind === 'incomplete' ? 'reviewIncomplete' : null
-  if (key === null || notice === null) return null
+  if (key === null || notice === null || notice.failureCode === 'service_unavailable') return null
   if (notice.kind === 'checking') return <div className={css.reviewChecking} role="status" aria-label={t('reviewNoticeTitle')}>
     <StateDot state="ongoing" /><span>{t('reviewChecking')}</span>
   </div>

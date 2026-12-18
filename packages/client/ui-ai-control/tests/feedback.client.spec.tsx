@@ -29,8 +29,8 @@ const t = makeTranslate(zh, commonZh)
 
 it.each([
   ['incomplete', true], ['incomplete', false], ['unknown', true], ['unknown', false],
-  ['failed', true], ['failed', false], ['needs_input', true], ['needs_input', false],
-] as const)('presents %s with candidate=%s and retains the draft', async (kind, hasCandidate) => {
+  ['failed', true, 'timeout'], ['failed', true, 'service_unavailable'], ['failed', false], ['needs_input', true], ['needs_input', false],
+] as const)('presents %s with candidate=%s and retains the draft', async (kind, hasCandidate, failureCode = undefined) => {
   runtime = await SlotTestRuntime.create()
   await runtime.declare({ 'conversation.input.dock': { kind: 'list', scope: 'session' } })
   await runtime.sessions.add({ id: sessionId })
@@ -40,7 +40,7 @@ it.each([
   const target = createSnapshotStore<FeedbackDialogRequest | null>({ messageId, isOpen: false })
   const candidate = { messageId, question_snapshot: '请提交申请', answer_snapshot: '缺少权限，申请未提交' }
   const retry = vi.fn()
-  const notice: ReviewNotice = { kind, reason: '申请未提交', ...(hasCandidate ? { candidate } : {}), ...(kind === 'failed' && hasCandidate ? { retry, failureCode: 'timeout' as const } : {}) }
+  const notice: ReviewNotice = { kind, reason: '申请未提交', ...(hasCandidate ? { candidate } : {}), ...(failureCode ? { retry, failureCode } : {}) }
   const openReview = vi.fn()
   runtime.slots.register({ name: 'conversation.input.dock', id: 'enterprise-review-test',
     inject: () => ({ hooks: { feedbackDialog: target }, openReview,
@@ -54,7 +54,7 @@ it.each([
     session: sessionSnapshot(sessionId),
     input: { draft: '', attachmentIds: [], draftRev: 0, phase: 'plain', occurrences: [], queue: [] },
   }, { session: reference })
-  if (kind === 'unknown' || kind === 'needs_input' || !hasCandidate) {
+  if (failureCode === 'service_unavailable' || kind === 'unknown' || kind === 'needs_input' || !hasCandidate) {
     expect(screen.queryByRole('dialog')).toBeNull()
     expect(screen.queryByRole('status', { name: zh.reviewNoticeTitle })).toBeNull()
     expect(screen.queryByText(notice.reason)).toBeNull()

@@ -47,7 +47,7 @@ interface PluginBench {
   }
 }
 
-async function setupPlugin(): Promise<PluginBench> {
+async function setupPlugin(externalOwnerOf?: (id: SessionId) => SessionId | undefined): Promise<PluginBench> {
   const ctx = new Context()
   let listener: ApprovalListener | undefined
   let registration: {
@@ -85,7 +85,7 @@ async function setupPlugin(): Promise<PluginBench> {
       return () => {}
     },
   } as never)
-  ctx.provide('sessions', { scopeOf } as never)
+  ctx.provide('sessions', { scopeOf, externalOwnerOf } as never)
   ctx.provide('uiSession', { registerPendingInteraction } as never)
   ctx.provide('slots', { inject: injectSlot, register, registerFactory: vi.fn() } as never)
   const shortcuts = vi.fn((entry: { label: () => string }) => { entry.label(); return () => {} })
@@ -213,6 +213,17 @@ describe('PendingApproval', () => {
 })
 
 describe('approval Remote Event consumer', () => {
+  it('returns the shared session decision to the local execution request', async () => {
+    const bench = await setupPlugin(local => local === id('local') ? id('shared') : undefined)
+    const scope = createScope(bench.ctx, id('local'))
+    await scope.fiber.await()
+    const result = bench.listener.call(scope.ctx, { toolName: 'bash' }, async () => 'unavailable')
+    const pending = bench.pending.getSnapshot()[0]!
+    expect(pending.sessionId).toBe(id('shared'))
+    await pending.answer('allowed-once')
+    await expect(result).resolves.toBe('allowed-once')
+  })
+
   it('delegates an event that has no Agent scope', async () => {
     const bench = await setupPlugin()
     const next = vi.fn(() => Promise.resolve<'unavailable'>('unavailable'))

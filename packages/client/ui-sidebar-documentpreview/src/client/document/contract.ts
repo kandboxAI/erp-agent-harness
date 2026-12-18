@@ -83,6 +83,12 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
         readonly absolutePath: string
       }
     }
+    /** Alternate source when the external Session's file is absent on this Host. */
+    'sidebar.right.tab.document.missing': {
+      kind: 'keyed'
+      scope: 'session'
+      owner: { readonly fileName: string }
+    }
     /** Renderer-specific controls before the document toolbar's reload button. */
     'sidebar.right.tab.document.action': {
       kind: 'keyed'
