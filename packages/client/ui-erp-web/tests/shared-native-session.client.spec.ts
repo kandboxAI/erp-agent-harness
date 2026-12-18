@@ -375,4 +375,142 @@ describe('sharedNativeSessions local overlay races', () => {
       harness.dispose()
     }
   })
+
+  it('surfaces server read-only project error message when sending fails with 403', async () => {
+    let registeredSource: ExternalSessionSource | undefined
+    const ctx = {
+      effect: () => undefined,
+      sessions: {
+        externalTurnSeqStride: 10_000,
+        registerExternal: (_id: SessionId, source: ExternalSessionSource) => {
+          registeredSource = source
+          return () => { registeredSource = undefined }
+        },
+        updateExternalTitle: vi.fn(),
+        reloadExternal: vi.fn(async () => undefined),
+        retain: vi.fn(),
+        list: { getSnapshot: () => ({ byId: {} }), subscribe: () => () => undefined },
+      },
+      uiWorkspace: { openSession: vi.fn() },
+    } as never
+    const shared = sharedNativeSessions(ctx)
+    shared.open({ id: CHAT_ID, title: '只读项目会话' })
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify({ code: 403, message: '当前项目为只读状态，仅可查看历史对话' }), {
+        status: 403,
+        headers: { 'content-type': 'application/json' },
+      }),
+    )
+    const result = await registeredSource!.send(
+      [{ type: 'text', text: '测试发送' }],
+      'cmd-1' as Parameters<ExternalSessionSource['send']>[1],
+      new AbortController().signal,
+    )
+    expect(result.ok).toBe(false)
+    if (!result.ok) {
+      expect(result.error.message).toBe('当前项目为只读状态，仅可查看历史对话')
+    }
+  })
+
+  it('re-verifies collaboration-execution on send even when localRef is already attached', async () => {
+    const harness = createHarness()
+    try {
+      const calls: string[] = []
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+        const url = requestUrl(input)
+        calls.push(url)
+        if (url.endsWith('/collaboration-execution')) {
+          return new Response(JSON.stringify({ code: 403, message: '当前项目为只读状态，仅可查看历史对话' }), {
+            status: 403,
+            headers: { 'content-type': 'application/json' },
+          })
+        }
+        throw new Error(`Unexpected fetch: ${url}`)
+      })
+
+      const blocked = await harness.source().send(
+        [{ type: 'text', text: '我觉得会议沟通细化很好，帮我合并到原方案中' }],
+        'cmd-2' as Parameters<ExternalSessionSource['send']>[1],
+        new AbortController().signal,
+      )
+      expect(calls).toHaveLength(1)
+      expect(calls[0]).toMatch(/\/collaboration-execution$/u)
+      expect(blocked.ok).toBe(false)
+      if (!blocked.ok) {
+        expect(blocked.error.message).toBe('当前项目为只读状态，仅可查看历史对话')
+      }
+    } finally {
+      harness.dispose()
+    }
+  })
+
+  it('opens newly created empty shared sessions immediately without blocking on initial remote history', async () => {
+    let registeredSource: ExternalSessionSource | undefined
+    const ctx = {
+      effect: () => undefined,
+      sessions: {
+        externalTurnSeqStride: 10_000,
+        registerExternal: (_id: SessionId, source: ExternalSessionSource) => {
+          registeredSource = source
+          return () => { registeredSource = undefined }
+        },
+        updateExternalTitle: vi.fn(),
+        reloadExternal: vi.fn(async () => undefined),
+        retain: vi.fn(() => ({
+          sessionId: LOCAL_ID,
+          release: vi.fn(),
+          binding: {
+            session: {
+              getSnapshot: () => ({ running: false, openState: 'open' }),
+              subscribe: () => () => undefined,
+              projections: {
+                faceOf: () => ({
+                  getSnapshot: () => ({ lastUsed: null, next: null }),
+                  subscribe: () => () => undefined,
+                }),
+              },
+              cancel: vi.fn(async () => ({ ok: true as const, value: { accepted: true as const } })),
+              prompt: vi.fn(async () => ({ ok: true as const, value: { accepted: true as const } })),
+            },
+            eventSource: {
+              getSnapshot: () => ({ entries: [] }),
+              subscribe: () => () => undefined,
+            },
+          },
+        })),
+        list: {
+          getSnapshot: () => ({ byId: {} }),
+          subscribe: () => () => undefined,
+        },
+      },
+      uiWorkspace: { openSession: vi.fn() },
+    } as never
+
+    const fetcher = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = requestUrl(input)
+      if (url.endsWith('/collaboration-events')) return jsonResponse([])
+      if (url.endsWith('/collaboration-local-overlay')) {
+        return jsonResponse({ localId: null, title: null, commandToTurn: {}, turns: {}, activeCommandNos: [] })
+      }
+      throw new Error(`Unexpected fetch: ${url}`)
+    })
+
+    const shared = sharedNativeSessions(ctx)
+    shared.open({ id: CHAT_ID, title: '共享会话 201baff8' }, LOCAL_ID, {
+      initialEmpty: true,
+      cwd: 'C:\\Users\\demo\\DSH\\Collaboration\\base-1\\共享资料库',
+    })
+    expect(registeredSource?.initialBlank).toBe(true)
+    expect(registeredSource?.cwd).toBe('C:\\Users\\demo\\DSH\\Collaboration\\base-1\\共享资料库')
+
+    const initial = await registeredSource!.read({}, new AbortController().signal)
+    expect(initial).toEqual({ ok: true, value: { messages: [], hasMore: false, tailIndex: 0 } })
+    expect(fetcher).not.toHaveBeenCalled()
+
+    // Account invalidation forces a real ERP read on the next full reload.
+    shared.invalidate()
+    const reloaded = await registeredSource!.read({}, new AbortController().signal)
+    expect(reloaded.ok).toBe(true)
+    expect(fetcher).toHaveBeenCalled()
+  })
 })

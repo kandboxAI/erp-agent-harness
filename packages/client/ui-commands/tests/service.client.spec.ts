@@ -1198,4 +1198,60 @@ describe('directory invalidation events', () => {
     await new Promise(resolve => setTimeout(resolve, 0))
     expect(source.matchSpace!(proj('s2'), '/attach')).not.toBeUndefined()
   })
+
+  it('resolves host commands and execute through the backing execution session for external shared sessions', async () => {
+    const { command, source, sessions, listCalls, executeCalls, remote } = await bench()
+    const externalId = sid('erp-shared-1')
+    const attachedRef = { current: undefined as SessionId | undefined }
+    const ensure = vi.fn(async () => {
+      attachedRef.current = sid('s1')
+      return sid('s1')
+    })
+    const externalHooks = Object.assign(sessions, {
+      isExternal: (id: SessionId) => id === externalId,
+      externalExecutionSessionId: (id: SessionId) => (id === externalId ? attachedRef.current : undefined),
+      ensureExternalExecutionSession: (id: SessionId) => (id === externalId ? ensure() : Promise.resolve(undefined)),
+      externalOwnerOf: (id: SessionId) => (id === sid('s1') ? externalId : undefined),
+    })
+
+    // Warm skips external sessions that do not have an attached local execution session yet.
+    source.warm!(proj(externalId))
+    expect(ensure).not.toHaveBeenCalled()
+
+    const rows = await source.candidates(proj(externalId), req(''))
+    expect(ensure).toHaveBeenCalledOnce()
+    expect(listCalls).toEqual([{ sessionId: sid('s1') }])
+    expect(rows.some(row => row.name === 'plan')).toBe(true)
+
+    const picked = source.onPick({
+      candidate: rows.find(row => row.name === 'plan')!,
+      session: proj(externalId),
+      position: 'leading',
+      via: 'menu',
+      action: 'pick',
+      span: { start: 0, end: 1, draftRev: 0 },
+    })
+    expect(picked).toBe('handled')
+    await vi.waitFor(() => { expect(executeCalls).toEqual([{ sessionId: sid('s1'), line: '/plan', images: [] }]) })
+
+    // Preset switch on the backing execution session invalidates the external owner's catalog too.
+    const countBeforePreset = listCalls.length
+    remote.emit('agent-preset/selected', [sid('s1'), 'minimal'])
+    await source.candidates(proj(externalId), req(''))
+    expect(listCalls.length).toBeGreaterThan(countBeforePreset)
+    expect(listCalls.every(call => call.sessionId === sid('s1'))).toBe(true)
+
+    // Read-only external session without writable execution binding still serves client contributions.
+    const readonlyId = sid('erp-shared-readonly')
+    command.register({
+      name: 'knowledge',
+      available: () => true,
+      ui: { kind: 'action', run: () => {} },
+    })
+    externalHooks.isExternal = (id?: SessionId) => id === readonlyId
+    externalHooks.externalExecutionSessionId = () => undefined
+    externalHooks.ensureExternalExecutionSession = async () => { throw new Error('read only') }
+    const readonlyRows = await source.candidates(proj(readonlyId), req(''))
+    expect(readonlyRows.map(row => row.name)).toEqual(['knowledge'])
+  })
 })

@@ -35,6 +35,8 @@ Electron caches the last confirmed UI language in `userData/desktop/locale-cache
 
 ERP suite packages use the suite product name for the native main-window title and keep it stable across ERP and chat navigation. The native window icon uses the packaged suite icon; the chat sidebar uses the same build-selected identity even when no brand plugin is installed. Unsigned local package validation resolves that same suite identity before comparing the build record.
 
+ERP Desktop lists `erp-gateway` for new model selections. Restored `deepseek-official` sessions keep their provider ID and use the same authenticated ERP endpoint.
+
 In ERP mode, each agent model request reads the current account's protected role and preference text from `GET /api/ai/context/prompt` through Electron main and adds it to that agent's system prompt. ERP owns position facts, templates and personal preferences; the Host does not cache them or replace the shared persona. The assembled prompt is retained in the Session log. An unavailable or invalid response stops that request instead of reusing an old identity; updating ERP and applying its context-table migrations are prerequisites. Diagnostic prompt assembly without an agent performs no ERP read.
 
 ERP page questions enter the conversation as indented JSON with Chinese labels for the question, page, subject, filters, and data source. Main validates renderer metadata before rendering; protocol versions, internal identifiers, routes, and timestamps stay out of the message. The message identifies demo data and preserves the requirement to query real data through authorized ERP tools.

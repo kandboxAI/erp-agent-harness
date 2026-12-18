@@ -3,7 +3,8 @@ import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context, Service } from '@deepseek-ai/cordis'
 import type { ConnectionFetchRoute } from '@deepseek-ai/dsh-client-connection'
-import { createMessage } from '@deepseek-ai/dsh-llm'
+import type { Agent, PreStepDecision } from '@deepseek-ai/dsh-agent'
+import { createMessage, createUserMessage, type UserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionSeq, type Session, type SessionEvent, type SessionId } from '@deepseek-ai/dsh-session'
 import { expect, it, vi } from 'vitest'
 import { collaborationWorkspacePath, registerCollaborationSync } from '../src/collaboration-sync.ts'
@@ -21,7 +22,8 @@ it('syncs the bound native chat and excludes context, thinking and private chats
   const prompt = { type: 'user/message', seq: 1, time: 2, data: {
     source: { kind: 'user' }, content: [{ type: 'text', text: '讲解一下这份资料' }],
   } }
-  const intermediateAssistant = { type: 'assistant/message', seq: 3, time: 3, data: { turn: 1, step: 1, message: {
+  const intermediateAssistant = { type: 'assistant/message', seq: 3, time: 3, data: { turn: 1, step: 1, stream: [], message: {
+    source: { kind: 'model', provider: 'mock', model: 'search' },
     content: [{ type: 'text', text: '先检索一下请假表' }, { type: 'tool-call', id: 'tc1', name: 'search', input: {} }],
   } } }
   const assistant: SessionEvent<'assistant/message'> = {
@@ -48,7 +50,7 @@ it('syncs the bound native chat and excludes context, thinking and private chats
       }
     }
   }
-  const remote = { id: baseId, tenant_id: 'tenant', owner_auth_user_id: 'owner' }
+  const remote = { id: baseId, tenant_id: 'tenant', owner_auth_user_id: 'owner', project_id: '0190f4c0-0000-7000-8000-000000000002' }
   const forwarded: { path: string; body: Record<string, unknown> }[] = []
   const cancel = vi.fn()
   const send = vi.fn()
@@ -97,9 +99,13 @@ it('syncs the bound native chat and excludes context, thinking and private chats
     } }, intermediateAssistant, assistant, turnEnd)
     const session = { id } as Session
     ctx.emit('session/event', session, assistant)
-    await vi.waitFor(() => expect(forwarded).toHaveLength(3))
+    await vi.waitFor(() => expect(forwarded).toHaveLength(4))
+    expect(forwarded[3]?.body).toMatchObject({
+      command_no: forwarded[2]?.body.command_no, calls: [{ model: 'search' }, { model: 'mock' }],
+    })
     expect(forwarded.map(item => [item.path.split('-').at(-1), item.body.author, item.body.content])).toEqual([
       ['create', undefined, undefined], ['sync', 'user', '讲解一下这份资料'], ['sync', 'assistant', '这是资料摘要'],
+      ['usage', undefined, undefined],
     ])
     const titleEvent = {
       type: 'session/title',
@@ -133,6 +139,7 @@ it('syncs the bound native chat and excludes context, thinking and private chats
     })
     expect(sharedPrompt.sections[0]?.text).toContain('共享资料')
     expect(sharedPrompt.sections[0]?.text).toContain(baseId)
+    expect(sharedPrompt.sections[0]?.text).toContain(remote.project_id)
     expect(sharedPrompt.sections[0]?.text).toContain('erp_knowledge_search')
 
     const privatePrompt = await ctx.waterfall(
@@ -172,7 +179,7 @@ it('syncs the bound native chat and excludes context, thinking and private chats
       'https://dsh.local/material/collaboration-execution', { method: 'POST', body: JSON.stringify({ session_id: baseId }) },
     ))
     expect((await executable.json()).data).toEqual({ localId: id })
-    expect(send).toHaveBeenCalledWith(expect.objectContaining({ source: { kind: 'erp-shared-context' } }), 'next-turn', false)
+    expect(send).not.toHaveBeenCalled()
     bridge.invalidateAuth()
     expect(cancel).toHaveBeenCalledWith({ kind: 'user' })
     const exportResponse = (method: string, extra = '') => routes.get('/material/collaboration-export')!.fetch(new Request(
@@ -219,6 +226,20 @@ it('syncs the bound native chat and excludes context, thinking and private chats
 
     // Switching to another authorized account resolves the shared workspace root without a local execution binding.
     const externalSharedId = ('erp-shared-' + remote.id) as SessionId
+    const externalZipHead = await ctx.waterfall(
+      'session-log-export/resolve',
+      { format: 'zip', sessionId: externalSharedId, request: new Request('https://dsh.local/api/session.export', { method: 'HEAD' }) },
+      fallbackNext,
+    )
+    expect(externalZipHead.status).toBe(200)
+    expect(externalZipHead.headers.get('content-disposition')).toContain("filename*=UTF-8''" + encodeURIComponent('流程优化-20261203.zip'))
+    const externalMd = await ctx.waterfall(
+      'session-log-export/resolve',
+      { format: 'markdown', sessionId: externalSharedId, request: new Request('https://dsh.local/api/session.markdown') },
+      fallbackNext,
+    )
+    expect(externalMd.status).toBe(200)
+    expect(await externalMd.text()).toContain('# 流程优化')
     const target = (session_id: string) => routes.get('/material/collaboration-target')!.fetch(new Request(
       'https://dsh.local/material/collaboration-target', { method: 'POST', body: JSON.stringify({ session_id }) },
     ))
@@ -350,6 +371,217 @@ it('exposes commandToTurn and activeCommandNos in local overlay before sync fini
     releaseSyncs.shift()?.()
   } finally {
     await ctx.fiber.dispose()
+    vi.unstubAllEnvs()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it('injects only unseen collaborator messages in agent/pre-step and persists contextCursor across restarts', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-erp-collaboration-ctx-'))
+  vi.stubEnv('DSH_HOME', root)
+  const baseId = '0190f4c0-0000-7000-8000-000000000003'
+  const id = 'shared-local-ctx' as SessionId
+  const remote = { id: baseId, tenant_id: 'tenant', owner_auth_user_id: 'owner' }
+  const localEvents: unknown[] = [
+    { type: 'turn/start', seq: 0, time: 1, data: { turn: 1 } },
+    {
+      type: 'user/message', seq: 1, time: 2, data: {
+        source: { kind: 'user' }, content: [{ type: 'text', text: '帮我写个协作方案' }],
+      },
+    },
+    {
+      type: 'assistant/message', seq: SessionSeq(2), time: 3, surfaceOp: 'append',
+      data: {
+        turn: 1, step: 1, stream: [], message: createMessage({
+          role: 'assistant', source: { kind: 'model', provider: 'mock', model: 'mock' },
+          content: [{ type: 'text', text: '已生成协作对话方案.docx' }],
+        }),
+      },
+    },
+    { type: 'turn/end', seq: 3, time: 4, data: { turn: 1, reason: { kind: 'completed' } } },
+  ]
+  const remoteEvents: { event_no: number; author_snapshot: string; content: string; command_no: string }[] = []
+  const eventRequests: { after?: number | undefined }[] = []
+  let agentLoaded = true
+
+  async function bootHost() {
+    const routes = new Map<string, ConnectionFetchRoute>()
+    class Connection extends Service {
+      fetch = {
+        register: (route: ConnectionFetchRoute) => {
+          routes.set(route.path, route)
+          return () => { routes.delete(route.path) }
+        },
+      }
+      constructor(ctx: Context) { super(ctx, 'connection') }
+    }
+    class SessionQuery extends Service {
+      constructor(ctx: Context) { super(ctx, 'sessionQuery') }
+      async readSession() {
+        return {
+          session: { cwd: join(homedir(), 'DSH', 'Collaboration', baseId, 'test') },
+          events: [...localEvents],
+        }
+      }
+    }
+    class Agents extends Service {
+      constructor(ctx: Context) { super(ctx, 'agents') }
+      get(sessionId: SessionId) {
+        return agentLoaded && sessionId === id ? { id, cancel: vi.fn(), send: vi.fn() } : undefined
+      }
+    }
+    const bridge = new ErpDesktopTools('https://erp.example.com', (message) => {
+      const row = message as { requestId: string; path: string; body: string }
+      const body = JSON.parse(row.body) as { after?: number; command_no?: string; author?: string; content?: string }
+      let data: unknown = { ...remote, base_id: baseId, name: 'test' }
+      if (row.path.endsWith('/collaboration-sync')) {
+        if (!remoteEvents.some(item => item.command_no === body.command_no)) {
+          remoteEvents.push({
+            event_no: remoteEvents.length + 1,
+            author_snapshot: body.author === 'assistant' ? 'AI 助手' : '管理员',
+            content: body.content ?? '',
+            command_no: body.command_no ?? '',
+          })
+        }
+        data = { ok: true }
+      } else if (row.path.endsWith('/collaboration-events')) {
+        eventRequests.push({ after: body.after })
+        data = body.after === undefined
+          ? remoteEvents.slice(-50)
+          : remoteEvents.filter(item => item.event_no > body.after!).slice(0, 50)
+      }
+      queueMicrotask(() => {
+        bridge.accept({
+          type: 'erp-tool-result',
+          requestId: row.requestId,
+          status: 200,
+          body: JSON.stringify({ code: 0, data }),
+        })
+      })
+    })
+    const ctx = new Context()
+    await ctx.plugin(Connection)
+    await ctx.plugin(SessionQuery)
+    await ctx.plugin(Agents)
+    registerCollaborationSync(ctx, bridge, '/material')
+    await vi.waitFor(() => { expect(routes.has('/material/collaboration-bind')).toBe(true) })
+    return { ctx, routes }
+  }
+
+  let host = await bootHost()
+  try {
+    // Bind empty session first, then sync turn 1 (events 1 and 2 belong to this local session).
+    const savedEvents = localEvents.splice(0, localEvents.length)
+    expect((await host.routes.get('/material/collaboration-bind')!.fetch(new Request(
+      'https://dsh.local/material/collaboration-bind',
+      { method: 'POST', body: JSON.stringify({ base_id: baseId, session_id: id }) },
+    ))).status).toBe(200)
+    localEvents.push(...savedEvents)
+    host.ctx.emit('session/event', { id } as Session, savedEvents[3] as SessionEvent)
+    await vi.waitFor(() => { expect(remoteEvents).toHaveLength(2) })
+
+    // Another collaborator adds events 3 and 4.
+    remoteEvents.push(
+      { event_no: 3, author_snapshot: '张三', content: '帮我细化一下会议沟通', command_no: 'foreign-cmd-3' },
+      { event_no: 4, author_snapshot: 'AI 助手', content: '已生成《协作对话方案-会议沟通细化.docx》', command_no: 'foreign-cmd-4' },
+    )
+
+    const signal = new AbortController().signal
+    const basePayload = {
+      agent: { id } as Agent,
+      turn: 2,
+      step: 1,
+      signal,
+      modelSelection: { provider: 'mock', model: 'mock' },
+    }
+
+    // Non-user steps and rejected decisions skip ERP fetches.
+    const runtimeOnly = createUserMessage({ source: { kind: 'runtime-context' }, content: [{ type: 'text', text: 'ctx' }] })
+    const skippedStep: PreStepDecision = await host.ctx.waterfall(
+      'agent/pre-step',
+      { ...basePayload, messages: [runtimeOnly] },
+      async () => ({ kind: 'enter' as const, messages: [runtimeOnly] }),
+    )
+    expect(skippedStep).toEqual({ kind: 'enter', messages: [runtimeOnly] })
+    const rejectedStep: PreStepDecision = await host.ctx.waterfall(
+      'agent/pre-step',
+      { ...basePayload, messages: [createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '被拒' }] })] },
+      async () => ({ kind: 'reject' as const }),
+    )
+    expect(rejectedStep).toEqual({ kind: 'reject' })
+    expect(eventRequests).toEqual([])
+
+    // User turn receives collaborator events 3 and 4 in the same step ahead of the user prompt, excluding own events 1 and 2.
+    const nextUser = createUserMessage({
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: '我觉得会议沟通细化很好，帮我合并到原方案中' }],
+    })
+    const entered: PreStepDecision = await host.ctx.waterfall(
+      'agent/pre-step',
+      { ...basePayload, messages: [nextUser] },
+      async () => ({ kind: 'enter' as const, messages: [nextUser] }),
+    )
+    expect(entered.kind).toBe('enter')
+    if (entered.kind !== 'enter') throw new Error('expected enter decision')
+    expect(entered.messages).toHaveLength(2)
+    const injected = entered.messages[0] as UserMessage
+    expect(injected.source).toEqual({ kind: 'erp-shared-context' })
+    expect(entered.messages[1]).toBe(nextUser)
+    const injectedText = injected.content[0]?.type === 'text' ? injected.content[0].text : ''
+    expect(injectedText).toContain('张三: 帮我细化一下会议沟通')
+    expect(injectedText).toContain('AI 助手: 已生成《协作对话方案-会议沟通细化.docx》')
+    expect(injectedText).not.toContain('帮我写个协作方案')
+    expect(injectedText).not.toContain('已生成协作对话方案.docx')
+
+    // Commit the injected message through session/event so contextCursor=4 persists to disk.
+    host.ctx.emit('session/event', { id } as Session, {
+      type: 'user/message', seq: SessionSeq(4), time: 5, surfaceOp: 'append', data: injected,
+    })
+    await new Promise(resolve => setTimeout(resolve, 25))
+
+    // Simulate Host restart: contextCursor=4 survives on disk, and execution reuses the local session before agent loads.
+    await host.ctx.fiber.dispose()
+    agentLoaded = false
+    host = await bootHost()
+    const reused = await host.routes.get('/material/collaboration-execution')!.fetch(new Request(
+      'https://dsh.local/material/collaboration-execution',
+      { method: 'POST', body: JSON.stringify({ session_id: baseId }) },
+    ))
+    expect((await reused.json() as { data: { localId: string } }).data).toEqual({ localId: id })
+
+    // No new remote events after 4 -> nothing injected.
+    const followUp = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '再检查一遍' }] })
+    const noNew: PreStepDecision = await host.ctx.waterfall(
+      'agent/pre-step',
+      { ...basePayload, turn: 3, messages: [followUp] },
+      async () => ({ kind: 'enter' as const, messages: [followUp] }),
+    )
+    expect(eventRequests.at(-1)).toEqual({ after: 4 })
+    expect(noNew).toEqual({ kind: 'enter', messages: [followUp] })
+
+    // More than 50 new remote events paginate to the tail so the newest messages are preserved.
+    for (let eventNo = 5; eventNo <= 65; eventNo += 1) {
+      remoteEvents.push({
+        event_no: eventNo,
+        author_snapshot: '张三',
+        content: `批量消息-${eventNo}`,
+        command_no: `foreign-cmd-${eventNo}`,
+      })
+    }
+    const paged: PreStepDecision = await host.ctx.waterfall(
+      'agent/pre-step',
+      { ...basePayload, turn: 4, messages: [followUp] },
+      async () => ({ kind: 'enter' as const, messages: [followUp] }),
+    )
+    expect(eventRequests.slice(-2)).toEqual([{ after: 4 }, { after: 54 }])
+    expect(paged.kind).toBe('enter')
+    if (paged.kind !== 'enter') throw new Error('expected enter decision')
+    expect(paged.messages).toHaveLength(2)
+    const pagedText = paged.messages[0]?.content[0]?.type === 'text' ? paged.messages[0].content[0].text : ''
+    expect(pagedText).toContain('批量消息-65')
+    expect(pagedText).not.toContain('批量消息-5\n')
+  } finally {
+    await host.ctx.fiber.dispose()
     vi.unstubAllEnvs()
     await rm(root, { recursive: true, force: true })
   }

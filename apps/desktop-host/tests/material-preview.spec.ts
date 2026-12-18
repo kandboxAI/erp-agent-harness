@@ -191,4 +191,53 @@ describe('personal library PDF preview', () => {
       office: () => undefined, fetcher: async () => new Response(pdf) })
     expect((await preview(request())).status).toBe(200)
   })
+
+  it('reuses cached PDF bytes only after live authorization and evicts on auth generation change', async () => {
+    let generation = 1
+    let authorized = true
+    const authorize = vi.fn(async () => authorized ? ticket('notes.pdf', pdf.byteLength) : { status: 403, body: '{}' })
+    const fetcher = vi.fn(async () => new Response(pdf))
+    const preview = createMaterialPreview({
+      apiOrigin: 'https://erp.example.com', authorize, office: () => undefined, fetcher,
+      cacheGeneration: () => generation,
+    })
+
+    expect((await preview(request())).status).toBe(200)
+    expect((await preview(request())).status).toBe(200)
+    expect(authorize).toHaveBeenCalledTimes(2)
+    expect(fetcher).toHaveBeenCalledTimes(1)
+
+    authorized = false
+    expect((await preview(request())).status).toBe(403)
+    expect(fetcher).toHaveBeenCalledTimes(1)
+
+    authorized = true
+    generation = 2
+    expect((await preview(request())).status).toBe(200)
+    expect(fetcher).toHaveBeenCalledTimes(2)
+  })
+
+  it('passes stable Office source key and version within one auth generation and rotates across accounts', async () => {
+    let generation = 1
+    const seen: { key: string; version: string }[] = []
+    const convert = vi.fn(async ({ source }: OfficeToPdfRequest) => {
+      seen.push({ key: source.key, version: source.version })
+      return { pdf, missingFonts: [], cacheKey: OfficeToPdfKey('cache'), generation: OfficeToPdfGeneration('generation') }
+    })
+    const preview = createMaterialPreview({
+      apiOrigin: 'https://erp.example.com',
+      authorize: async () => ticket('plan.docx', docx.byteLength),
+      office: () => convert,
+      fetcher: vi.fn(async () => new Response(docx)),
+      cacheGeneration: () => generation,
+    })
+
+    expect((await preview(request())).status).toBe(200)
+    expect((await preview(request())).status).toBe(200)
+    expect(seen[0]).toEqual(seen[1])
+
+    generation = 2
+    expect((await preview(request())).status).toBe(200)
+    expect(seen[2]?.key).not.toBe(seen[0]?.key)
+  })
 })

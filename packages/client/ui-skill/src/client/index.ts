@@ -117,16 +117,30 @@ export function apply(ctx: ClientContext): void {
     if (existing !== undefined) return existing
     const abort = new AbortController()
     const promise = (async () => {
-      if (sessions.binding(sessionId) === undefined) {
-        throw new Error(`skill catalog requires a retained session "${sessionId}"`)
+      let targetId: SessionId | undefined = sessionId
+      if (sessions.isExternal(sessionId)) {
+        targetId = sessions.externalExecutionSessionId?.(sessionId)
+        if (targetId === undefined) {
+          try {
+            targetId = await sessions.ensureExternalExecutionSession?.(sessionId, abort.signal)
+          } catch (error) {
+            if (abort.signal.aborted) throw error
+            return []
+          }
+        }
+        abort.signal.throwIfAborted()
+        if (targetId === undefined) return []
       }
-      return sessions.using(sessionId, { source: 'skillCatalog', signal: abort.signal }, async (reference) => {
+      if (sessions.binding(targetId) === undefined) {
+        throw new Error(`skill catalog requires a retained session "${targetId}"`)
+      }
+      return sessions.using(targetId, { source: 'skillCatalog', signal: abort.signal }, async (reference) => {
         abort.signal.throwIfAborted()
         const state = reference.binding.session.getSnapshot()
         if (state.openState !== 'open') {
-          throw state.openError ?? new Error(`session "${sessionId}" is not open`)
+          throw state.openError ?? new Error(`session "${targetId}" is not open`)
         }
-        const result = await skills.list({ sessionId }, abort.signal)
+        const result = await skills.list({ sessionId: targetId }, abort.signal)
         abort.signal.throwIfAborted()
         if (!result.ok) throw new Error(`skills/list failed: ${result.error.code}: ${result.error.message}`)
         return result.value.skills
@@ -187,6 +201,7 @@ export function apply(ctx: ClientContext): void {
       // Fire-and-forget scope-birth prewarm; the shared fetch reports
       // through candidates.
       if (sessions.subagentAddress(session.sessionId) !== undefined) return
+      if (sessions.isExternal(session.sessionId) && sessions.externalExecutionSessionId?.(session.sessionId) === undefined) return
       fetchCatalog(session.sessionId).promise.catch(() => {})
     },
     lexicon(session) {
@@ -204,11 +219,12 @@ export function apply(ctx: ClientContext): void {
     },
     openReference(session, { ref }) {
       if (sessions.subagentAddress(session.sessionId) !== undefined) return false
-      const cwd = sessions.list.getSnapshot().byId[session.sessionId]?.cwd
+      const targetId = sessions.externalExecutionSessionId?.(session.sessionId) ?? session.sessionId
+      const cwd = sessions.list.getSnapshot().byId[targetId]?.cwd
       const open = (catalog: readonly SkillEntry[]): boolean => {
         const path = catalog.find(skill => `/${skill.name}` === ref)?.path
         if (path === undefined) return false
-        ctx.sidebarRight.openResource(fileAddressFor(session.sessionId, cwd, path))
+        ctx.sidebarRight.openResource(fileAddressFor(targetId, cwd, path))
         return true
       }
       const settled = fetches.get(session.sessionId)?.settled
@@ -248,7 +264,11 @@ export function apply(ctx: ClientContext): void {
   const inputTriggers = ctx.get('inputTriggers') as InputTriggerServiceContract
   // A preset decides which skill providers an agent reads, so a switched
   // session's cached catalog belongs to the composition it no longer runs.
-  ctx.remote.$on('agent-preset/selected', invalidate)
+  ctx.remote.$on('agent-preset/selected', (sessionId) => {
+    invalidate(sessionId)
+    const owner = sessions.externalOwnerOf?.(sessionId)
+    if (owner !== undefined) invalidate(owner)
+  })
   // The Host announces every manager operation after its reload without
   // naming what changed, and a switched plugin may register providers in the
   // global layer every session reads, so each one drops every cached catalog.

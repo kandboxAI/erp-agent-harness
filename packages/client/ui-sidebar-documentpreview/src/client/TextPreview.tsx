@@ -44,6 +44,7 @@ export type { LoadedPage } from './text/lines.ts'
 
 /** Private registration inputs; the framework binds the registry source to useDocumentPreviews. */
 export interface TextPreviewInjected extends TextInjected {
+  readonly external?: boolean
   readonly hooks: { readonly documentPreviews: ObservableSnapshot<readonly DocumentPreviewDefinition[]> }
 }
 
@@ -52,7 +53,7 @@ export type TextPreviewProps =
   & PropsRuntime<'sidebar.right.pane.tab'>
   & PropsRenderSlots<
     | 'sidebar.right.tab.document' | 'sidebar.right.tab.document.action' | 'sidebar.right.tab.document.actions'
-    | 'sidebar.right.tab.document.unpreviewable'
+    | 'sidebar.right.tab.document.unpreviewable' | 'sidebar.right.tab.document.missing'
   >
   & PropsRenderFactories
   & PropsStore<TextStore>
@@ -67,7 +68,7 @@ export type TextPreviewProps =
 export function TextPreview({
   useTabInfo, useResource, useStore, actions, loadPage, reloadPages,
   loadAll, reloadAll, prepareRenderer, useDocumentPreviews, renderSlot, renderFactorySlot, t,
-  addResource, setResources, useContextMenu, sessionId,
+  addResource, setResources, useContextMenu, sessionId, external,
 }: TextPreviewProps): ReactNode {
   const { tab, panel } = useTabInfo()
   const { getTriggerProps } = useContextMenu()
@@ -221,6 +222,11 @@ export function TextPreview({
     pathTrigger: getTriggerProps({ kind: 'file', value: { sessionId, path: displayPath, paneId: panel.id, ...(line === undefined ? {} : { line }) } }),
     useTabInfo,
     renderFactorySlot,
+  }
+  if (external && !hasContent && meta.failure?.code === 'workspace-file/not-found') {
+    return renderSlot('sidebar.right.tab.document.missing', { fileName: pathPartsOf(file.path).name }, {
+      entryKey: 'external', fallback: <p className={css.statusLine}>{failureLine(t, meta.failure)}</p>,
+    })
   }
   const handoff = fileOwner !== undefined && renderSlot('sidebar.right.tab.document.actions', fileOwner)
 

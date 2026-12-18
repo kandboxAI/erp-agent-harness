@@ -32,7 +32,9 @@ export function ConversationContent(props: ConversationContentProps) {
   const pendingInteraction = useSessionStatus(snapshot =>
     sessionId === undefined ? undefined : snapshot.get(sessionId)?.pendingInteraction)
   const inputState = useInput(s => s)
-  const cwd = useSessions(s => sessionId === undefined ? undefined : s.byId[sessionId]?.cwd)
+  const summary = useSessions(s => sessionId === undefined ? undefined : s.byId[sessionId])
+  const cwd = summary?.cwd
+  const isExternalSession = summary?.external === true
   const workspaces = useWorkspaces(s => s)
   // A plugin this package cannot import (ui-model-selection) says this session cannot
   // send; its reason is already localized by whoever raised it.
@@ -90,33 +92,39 @@ export function ConversationContent(props: ConversationContentProps) {
   //   1. a just-picked workspace (pending) → its title;
   //   2. cold start, no session yet → placeholder ("Choose workspace");
   //   3. the blank session's workspace is in the list → its title;
-  //   4. list still loading → cwd folder name bridges so the title does not
-  //      flash on refresh (empty cwd → placeholder);
-  //   5. list ready but no owning workspace (deleted from the sidebar) →
-  //      placeholder, never the deleted folder's name via cwd.
+  //   4. external blank session with a fixed directory, or list still loading →
+  //      cwd folder name (empty cwd → placeholder);
+  //   5. list ready but no owning workspace for an ordinary session (deleted
+  //      from the sidebar) → placeholder, never the deleted folder's name via cwd.
   // A title still automatic reads in the reader's language, matching the
   // sidebar row the same Workspace has there.
   const storedChipTitle = pendingWorkspace?.title
     ?? (sessionId === undefined
       ? undefined
       : sessionWorkspace?.title
-        ?? (workspaces.phase === 'ready' || cwd === undefined || cwd === ''
+        ?? ((workspaces.phase === 'ready' && !isExternalSession) || cwd === undefined || cwd === ''
           ? undefined
           : workspaceLabel(cwd)))
   const chipTitle = storedChipTitle === undefined
     ? undefined
     : workspaceDisplayTitle(storedChipTitle, t('workspace.defaultName'))
+  const workspaceLocked = isExternalSession && chipTitle !== undefined
+
+  useEffect(() => {
+    if (workspaceLocked) setPickerOpen(false)
+  }, [workspaceLocked])
 
   const heroWorkspaceRow = (
     <div className={css.heroWorkspaceRow}>
       <WorkspaceChip
         buttonRef={pickerAnchor}
         label={chipTitle}
-        menuOpen={pickerOpen}
-        onClick={() => { setPickerOpen(open => !open) }}
+        menuOpen={workspaceLocked ? false : pickerOpen}
+        disabled={workspaceLocked}
+        onClick={workspaceLocked ? undefined : () => { setPickerOpen(open => !open) }}
         t={t}
       />
-      {renderSlot('conversation.hero.workspace', {
+      {!workspaceLocked && renderSlot('conversation.hero.workspace', {
         open: pickerOpen,
         anchorRef: pickerAnchor,
         selectedId: pendingWorkspaceId ?? sessionWorkspace?.workspaceId,

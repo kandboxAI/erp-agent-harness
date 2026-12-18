@@ -57,6 +57,7 @@ async function bench(
   durable: readonly PendingUserQuestion[] | 'absent' = [],
   remainingMs = 60_000,
   initialInbox: InboxWireState = emptyInbox(),
+  externalOwnerOf?: (id: SessionId) => SessionId | undefined,
 ) {
   const ctx = new Context()
   await ctx.plugin(SlotRegistry).await()
@@ -92,7 +93,7 @@ async function bench(
   const binding = vi.fn((sessionId: SessionId) => sessionId === SESSION_ID
     ? ({ sessionId: SESSION_ID, session: { projections: { faceOf: (name: string) => name === 'inbox' ? inbox : projection } } })
     : undefined)
-  ctx.provide('sessions', { scopeOf, list, binding } as never)
+  ctx.provide('sessions', { scopeOf, list, binding, externalOwnerOf } as never)
   const pending = new Map<PendingQuestion, () => Promise<void>>()
   const registerPendingInteraction = vi.fn((_precedence: (value: PendingQuestion) => number) => (
     value: PendingQuestion,
@@ -180,6 +181,22 @@ const timed = (): QuestionRequest => ({
 })
 
 describe('apply', () => {
+  it('shows a shared question while keeping the timed wait on the execution session', async () => {
+    const sharedId = 'erp-shared' as SessionId
+    const b = await bench(true, [], 60_000, emptyInbox(), id => id === SESSION_ID ? sharedId : undefined)
+    try {
+      const result = b.invoke(b.agent, timed(), async () => ANSWER)
+      const card = b.pending.getSnapshot()[0]!
+      expect(card.sessionId).toBe(sharedId)
+      expect(b.remoteQuestions.attachWait.mock.calls[0]?.[0]).toBe(SESSION_ID)
+      await vi.waitFor(() => { expect(card.snapshot().channel).toBe('waterfall') })
+      await card.answer(ANSWER)
+      await expect(result).resolves.toEqual(ANSWER)
+    } finally {
+      await b.fiber.dispose()
+    }
+  })
+
   it('delegates an expired foreground wait and releases its claim stream', async () => {
     const b = await bench()
     const dispose = vi.fn()

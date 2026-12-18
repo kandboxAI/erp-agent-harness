@@ -45,13 +45,25 @@ import type {
 export type * from './types.ts'
 
 declare module '@deepseek-ai/cordis' {
+  interface Events {
+    /**
+     * Resolve an external Session's file root or delegate to the Session header.
+     * @mode waterfall
+     * @param sessionId - Session addressed by the file request.
+     * @param next - Resolve through remaining providers and local headers.
+     */
+    'workspace-files/resolve-scope'(
+      sessionId: SessionId,
+      next: () => Promise<WorkspaceFileScope | undefined>,
+    ): Promise<WorkspaceFileScope | undefined>
+  }
   interface Context {
     /** Host owner of the `workspaceFiles` Remote namespace. */
     workspaceFiles: WorkspaceFiles
   }
 }
 
-/** Header-derived file resolution context for one Session identity. */
+/** Host-resolved file context for one Session identity. */
 export interface WorkspaceFileScope {
   /** Session identity received on the wire. */
   readonly sessionId: SessionId
@@ -206,7 +218,7 @@ export class WorkspaceFiles extends TypertRemoteService {
         resource: 'session',
         hostTypeSymbol: '@deepseek-ai/dsh-api-workspace-files#WorkspaceFileScope',
         wireTypeSymbol: '@deepseek-ai/dsh-session/types#SessionId',
-        resolve: async (sessionId) => {
+        resolve: sessionId => scope.waterfall('workspace-files/resolve-scope', sessionId, async () => {
           const live = scope.sessions.get(sessionId)?.header
           const stored = live === undefined
             ? await scope.get('sessionPersistence')?.stat(sessionId)
@@ -217,7 +229,7 @@ export class WorkspaceFiles extends TypertRemoteService {
             sessionId,
             workspaceRoot: header.cwd ?? scope.sandboxPolicy.workspaceRoot,
           }
-        },
+        }),
       })
     })
   }

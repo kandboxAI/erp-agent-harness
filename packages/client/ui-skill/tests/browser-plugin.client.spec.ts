@@ -603,4 +603,44 @@ describe('reference preview', () => {
     expect(list).not.toHaveBeenCalled()
     expect(openResource).not.toHaveBeenCalled()
   })
+
+  it('resolves skills and preview paths through the backing execution session for external shared sessions', async () => {
+    const list = vi.fn(listOk(rows))
+    const { source, sessions, openResource, remote } = await bench(list)
+    const externalId = sid('erp-shared-1')
+    const attachedRef = { current: undefined as SessionId | undefined }
+    const ensure = vi.fn(async () => {
+      attachedRef.current = sid('first')
+      return sid('first')
+    })
+    const externalHooks = Object.assign(sessions, {
+      isExternal: (id: SessionId) => id === externalId,
+      externalExecutionSessionId: (id: SessionId) => (id === externalId ? attachedRef.current : undefined),
+      ensureExternalExecutionSession: (id: SessionId) => (id === externalId ? ensure() : Promise.resolve(undefined)),
+      externalOwnerOf: (id: SessionId) => (id === sid('first') ? externalId : undefined),
+    })
+
+    // Warm skips external sessions that do not have an attached local execution session yet.
+    source.warm!(proj(externalId))
+    expect(ensure).not.toHaveBeenCalled()
+
+    const candidates = await source.candidates(proj(externalId), req(''))
+    expect(ensure).toHaveBeenCalledOnce()
+    expect(list).toHaveBeenCalledWith({ sessionId: sid('first') }, expect.any(AbortSignal))
+    expect(candidates.map(item => item.name)).toEqual(['review', 'virtual'])
+
+    expect(source.openReference!(proj(externalId), { ref: '/review' })).toBe(true)
+    expect(openResource).toHaveBeenCalledWith('dsh-resource://file/session/first//skills/review/SKILL.md')
+
+    remote.emit('agent-preset/selected', [sid('first'), 'minimal'])
+    await source.candidates(proj(externalId), req(''))
+    expect(list).toHaveBeenCalledTimes(2)
+
+    // Read-only external session returns an empty skill list without failing the menu.
+    const readonlyId = sid('erp-shared-readonly')
+    externalHooks.isExternal = (id?: SessionId) => id === readonlyId
+    externalHooks.externalExecutionSessionId = () => undefined
+    externalHooks.ensureExternalExecutionSession = async () => { throw new Error('read only') }
+    expect(await source.candidates(proj(readonlyId), req(''))).toEqual([])
+  })
 })

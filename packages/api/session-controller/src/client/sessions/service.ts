@@ -36,6 +36,8 @@ export interface SessionSummary {
   parentId?: SessionId
   /** Coarse durable origin for navigation filtering; not a continuation capability. */
   origin?: 'subagent'
+  /** True for browser-registered external Sessions not owned by the Workspace registry. */
+  external?: boolean
   /** Format classification supplied by the Host list, when available. */
   formatStatus?: SessionListEntry['formatStatus']
   /** Host running state for `ids` members; a display fallback for other rows. */
@@ -792,15 +794,18 @@ export class ClientSessions implements ISessions {
       const localId = external.executionSessionId?.()
       const localSummary = localId === undefined ? undefined : byId[localId]
       const title = this.externalTitles.get(id) ?? external.title
+      const resident = this.scopes.get(id)?.session.getSnapshot()
+      const cwd = localSummary?.cwd ?? external.cwd
       byId[id] = {
         id,
         title,
         displayTitle: title,
+        external: true,
         running: localSummary?.running ?? false,
-        blank: false,
+        blank: resident !== undefined ? resident.blank : external.initialBlank === true,
         updatedAt: 0,
         retainedBy: this.retentionSnapshot(id).retainedBy,
-        ...(localSummary?.cwd === undefined ? {} : { cwd: localSummary.cwd }),
+        ...(cwd === undefined ? {} : { cwd }),
       }
     }
     this.list.set({ ids, byId, phase, projectionsBySession })

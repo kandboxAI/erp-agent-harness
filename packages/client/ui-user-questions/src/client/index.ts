@@ -212,8 +212,10 @@ async function answerQuestion(
   next: ClientQuestionNext,
   cards: QuestionCards,
 ): Promise<ClientQuestionAnswer> {
-  const sessionId = ctx.sessions.scopeOf(owner)
-  if (sessionId === undefined) return next()
+  const ownerSessionId = ctx.sessions.scopeOf(owner)
+  if (ownerSessionId === undefined) return next()
+  // 共享会话展示卡片，本地执行会话继续处理请求。
+  const sessionId = ctx.sessions.externalOwnerOf?.(ownerSessionId) ?? ownerSessionId
   const callId = request.wait?.callId
   const card = cards.ensure(sessionId, request.questions, callId)
   const claimLifetime = new AbortController()
@@ -224,7 +226,7 @@ async function answerQuestion(
   let delegateRequest: (() => void) | undefined
   const releaseClaim = request.wait?.timed === true && callId !== undefined
     ? ctx.effect(() => {
-      claim = ctx.remote.userQuestions.attachWait(sessionId, callId, claimSignal)
+      claim = ctx.remote.userQuestions.attachWait(ownerSessionId, callId, claimSignal)
       return async () => {
         delegateRequest?.()
         claimLifetime.abort()

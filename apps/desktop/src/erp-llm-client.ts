@@ -202,7 +202,7 @@ export class ErpLlmCredentialManager {
     const generation = this.generation
     if (!accessToken) throw new Error('请先登录 ERP')
     const materialLibraryPath = new RegExp(
-      '^/api/knowledge/material-library/(mine|folder|save|match-personal|replace-personal|download|delete|delete-shared|preview-file|write-markdown|bases|shared|contribute|match-documents|revise|read|'
+      '^/api/knowledge/material-library/(mine|folder|save|match-personal|replace-personal|download|delete|delete-shared|preview-file|write-markdown|bases|shared|find-shared|contribute|match-documents|revise|read|'
       + 'shared-excel-link|shared-image-link|shared-document-link|'
       + 'create-shared-markdown|edit-shared-markdown|save-shared-markdown|collaboration-(?:sessions|events|create|send|sync|title|author|participants|join|export|run))$', 'u',
     )
@@ -216,8 +216,23 @@ export class ErpLlmCredentialManager {
         throw new Error('共享会话与当前 ERP 登录账号不匹配')
       }
     }
-    const response = await this.fetcher(new URL(path, this.apiOrigin).href, {
-      method: 'POST', body, redirect: 'error',
+    // 只读成员也能查找已发布文档，上传预检接口要求贡献权限。
+    const lookup = path.endsWith('/find-shared')
+    const target = new URL(path, this.apiOrigin)
+    if (lookup) {
+      const input = JSON.parse(body) as { base_id?: unknown; file_name?: unknown; page?: unknown }
+      if (typeof input.base_id !== 'string' || !/^[0-9a-f-]{36}$/iu.test(input.base_id)
+        || typeof input.file_name !== 'string' || !input.file_name.trim() || input.file_name.length > 256
+        || typeof input.page !== 'number' || !Number.isSafeInteger(input.page) || input.page < 1) {
+        throw new Error('知识库文档查询参数无效')
+      }
+      target.pathname = '/api/knowledge/document-page'
+      target.search = new URLSearchParams({
+        knowledge_base_id: input.base_id, query: input.file_name, page: String(input.page),
+      }).toString()
+    }
+    const response = await this.fetcher(target.href, {
+      ...(lookup ? { method: 'GET' } : { method: 'POST', body }), redirect: 'error',
       headers: { authorization: `Bearer ${accessToken}`, 'content-type': 'application/json', accept: 'application/json' },
       ...(path.endsWith('/download') || scopedCollaboration ? { signal: AbortSignal.timeout(15_000) } : {}),
     })

@@ -254,7 +254,7 @@ export class SessionManager {
         session.handleBlank(this.effectiveBlank(summary))
         session.handleRunning(summary.running)
       } else if (this.externalSources.has(sessionId)) {
-        session.handleBlank(false)
+        session.handleBlank(this.externalSources.get(sessionId)?.initialBlank === true)
       } else {
         const address = this.addresses.get(sessionId)
         const child = address === undefined ? undefined : this.projectionStores.get(address.parentSessionId)?.values().subagentCatalog

@@ -9,7 +9,7 @@ import type {
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types'
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
 import type { SharedEvent, SharedSession } from './shared-chat-resource.ts'
-import { materialRequest } from './material-library-request.ts'
+import { MaterialRequestError, materialRequest } from './material-library-request.ts'
 
 type SessionId = Parameters<Context['sessions']['registerExternal']>[0]
 export type SharedMessageAuthor = { name: string; avatarUrl?: string | undefined }
@@ -118,7 +118,11 @@ export function sharedNativeSessions(ctx: Context, options?: {
         void ctx.sessions.reloadExternal(id as SessionId)
       }
     },
-    open(chat: SharedSession, initialLocalId?: SessionId): SessionId {
+    open(
+      chat: SharedSession,
+      initialLocalId?: SessionId,
+      openOptions?: { readonly initialEmpty?: boolean; readonly cwd?: string },
+    ): SessionId {
       const id = ('erp-shared-' + chat.id) as SessionId
       let existing = registered.get(id)
       if (existing === undefined) {
@@ -139,10 +143,12 @@ export function sharedNativeSessions(ctx: Context, options?: {
           tailEntries: [],
           modelSelection: EMPTY_MODEL_SELECTION,
         }
-        let sawEmpty = false
+        let skipInitialRemoteRead = openOptions?.initialEmpty === true
+        let sawEmpty = skipInitialRemoteRead
         let notifiedEngaged = false
 
         const resetOverlayState = (): void => {
+          skipInitialRemoteRead = false
           authors.clear()
           emittedLocalTurns.clear()
           turnAnchorIndex.clear()
@@ -243,8 +249,8 @@ export function sharedNativeSessions(ctx: Context, options?: {
           emit()
         }
 
-        const ensureLocal = async (signal?: AbortSignal): Promise<SessionId> => {
-          if (localRef !== undefined) return localRef.sessionId
+        const ensureLocal = async (signal?: AbortSignal, verify = false): Promise<SessionId> => {
+          if (localRef !== undefined && !verify) return localRef.sessionId
           const requestSignal = AbortSignal.any(signal ? [signal, executionLifetime.signal] : [executionLifetime.signal])
           const target = await materialRequest<{ path: string } | { localId: SessionId }>(
             'collaboration-execution', { session_id: chat.id }, requestSignal)
@@ -262,6 +268,8 @@ export function sharedNativeSessions(ctx: Context, options?: {
 
         const source: ExternalSessionSource = {
           title: chat.title,
+          ...(openOptions?.initialEmpty === true ? { initialBlank: true } : {}),
+          ...(openOptions?.cwd ? { cwd: openOptions.cwd } : {}),
           zipExportRoute: `api/erp/material-library/collaboration-export?${new URLSearchParams({ sessionId: chat.id }).toString()}`,
           markdownExportRoute: `api/erp/material-library/collaboration-export?${
             new URLSearchParams({ sessionId: chat.id, format: 'markdown' }).toString()
@@ -281,6 +289,11 @@ export function sharedNativeSessions(ctx: Context, options?: {
             try {
               const isAborted = (): boolean => signal.aborted
               const isFullRead = range.after === undefined && range.before === undefined
+              if (isFullRead && skipInitialRemoteRead) {
+                resetOverlayState()
+                sawEmpty = true
+                return { ok: true, value: { messages: [], hasMore: false, tailIndex: 0 } }
+              }
               const wasLive = currentLive.running || currentLive.tailEntries.length > 0
               const [rows, fetchedOverlay] = await Promise.all([
                 materialRequest<SharedEvent[]>('collaboration-events', { session_id: chat.id, ...range }, signal),
@@ -430,7 +443,10 @@ export function sharedNativeSessions(ctx: Context, options?: {
                   ...(removedIndexes.length === 0 ? {} : { removedIndexes }),
                 },
               }
-            } catch { return { ok: false, error: denied() } }
+            } catch (error) {
+              const message = error instanceof MaterialRequestError && error.message ? error.message : undefined
+              return { ok: false, error: message ? new RemoteError('erp-shared-chat/unavailable', message, {}) : denied() }
+            }
           },
           async send(content, command_no, signal) {
             if (content.some(part => part.type !== 'text')) return {
@@ -442,10 +458,13 @@ export function sharedNativeSessions(ctx: Context, options?: {
             }
             try {
               const requestSignal = AbortSignal.any(signal ? [signal, executionLifetime.signal] : [executionLifetime.signal])
-              await ensureLocal(requestSignal)
+              await ensureLocal(requestSignal, true)
               if (localRef === undefined) return { ok: false, error: denied() }
               return await localRef.binding.session.prompt([{ type: 'text', text }], 'queue', requestSignal, command_no)
-            } catch { return { ok: false, error: denied() } }
+            } catch (error) {
+              const message = error instanceof MaterialRequestError && error.message ? error.message : undefined
+              return { ok: false, error: message ? new RemoteError('erp-shared-chat/unavailable', message, {}) : denied() }
+            }
           },
         }
         const dispose = ctx.sessions.registerExternal(id, source)

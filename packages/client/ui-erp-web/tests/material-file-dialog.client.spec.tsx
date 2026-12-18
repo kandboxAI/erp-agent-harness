@@ -1,11 +1,29 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
+import { SharedFilePreview } from '../src/client/SharedFilePreview.tsx'
 import { MaterialFileDialog } from '../src/client/MaterialFileDialog.tsx'
 import { zh } from '../src/client/locales.ts'
 import { makeTranslate } from '../../../test-support/client-runtime/src/translate.ts'
 
 afterEach(() => { cleanup(); vi.unstubAllGlobals() })
+
+it('opens the authorized library PDF for a unique exact name and reports a missing upload separately', async () => {
+  const fileName = '方案.docx'
+  const fetcher = vi.fn(async (url: string) => {
+    if (url.includes('preview-pdf')) return new Response('pdf', { headers: { 'content-type': 'application/pdf' } })
+    return Response.json({ code: 0, data: {
+      items: [{ document_name: fileName, id: 'doc', published_version_no: 1 }], total: 1,
+    } })
+  })
+  vi.stubGlobal('fetch', fetcher)
+  const props = { baseId: 'base', onAccountChange: undefined, t: makeTranslate(zh), renderFactorySlot: vi.fn() }
+  const view = render(<SharedFilePreview {...props} fileName={fileName} />)
+  await waitFor(() => expect(fetcher).toHaveBeenCalledWith(
+    '/api/erp/material-library/preview-pdf?document_id=doc', expect.anything()))
+  view.rerender(<SharedFilePreview {...props} fileName="其他方案.docx" />)
+  await screen.findByText(zh.sharedFileMissing)
+})
 
 it('creates a document with live preview and saves its editable source', async () => {
   const fetcher = vi.fn(async (_url: string, _init: RequestInit) => Response.json({ code: 0, data: {} }))

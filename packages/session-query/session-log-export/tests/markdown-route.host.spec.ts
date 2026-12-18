@@ -80,6 +80,7 @@ async function mounted(
   sessionQuery: unknown,
   persistence?: Pick<SessionPersistence, 'stat'>,
 ): Promise<{
+  readonly ctx: Context
   readonly shared: ReturnType<HostConnectionService['createSharedFetchHandler']>
   readonly connection: HostConnectionService
   readonly dispose: () => Promise<void>
@@ -93,6 +94,7 @@ async function mounted(
   const fiber = ctx.plugin({ inject: [...inject], apply })
   await fiber
   return {
+    ctx,
     shared: connection.createSharedFetchHandler('/api'),
     connection,
     dispose: () => fiber.dispose(),
@@ -237,6 +239,29 @@ describe('Session Markdown Fetch route', () => {
     expect(await response.text()).toContain('# Route title from events')
     expect(readSession).toHaveBeenCalledOnce()
     expect(readTitle).not.toHaveBeenCalled()
+    await dispose()
+  })
+
+  it('allows a session-log-export/resolve listener to handle Markdown export before local persistence', async () => {
+    const readSession = vi.fn(async () => { throw missingSessionError() })
+    const { ctx, shared, connection, dispose } = await mounted(query({ readSession }))
+    ctx.on('session-log-export/resolve', async (input, next) => {
+      if (input.format === 'markdown' && input.sessionId === 'erp-shared-1') {
+        return new Response('# Shared title\n', {
+          status: 200,
+          headers: { 'content-type': 'text/markdown; charset=utf-8' },
+        })
+      }
+      return next()
+    })
+
+    const response = await shared.fetch(
+      request(`${SESSION_MARKDOWN_EXPORT_PATH}?sessionId=erp-shared-1`),
+      connection.browserPeer,
+    )
+    expect(response.status).toBe(200)
+    expect(await response.text()).toBe('# Shared title\n')
+    expect(readSession).not.toHaveBeenCalled()
     await dispose()
   })
 })

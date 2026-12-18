@@ -63,8 +63,15 @@ it('inserts only the picked knowledge base and releases both registrations on di
     await expect(registered.codec?.serialize(namedRef, request.signal)).resolves.toBe(namedRef)
     expect(registered.onPick({ candidate: { ...rows[0]!, value: JSON.stringify({ knowledge_base_id: baseId, knowledge_base_name: '制度] \\内审' }) }, session, position: 'inline', via: 'menu', action: 'pick',
       span: { start: 0, end: 6, draftRev: 1 } })).toMatchObject({ insert: { ref: `@[制度\\] \\\\内审](knowledge-base:${baseId})` } })
-    expect(await registered.candidates(session, { ...request, query: 'ordinary-file' })).toEqual([])
+    expect(await registered.candidates(session, { ...request, query: 'dir/file.md' })).toEqual([])
+    expect(await registered.candidates(session, { ...request, query: '员工', drilled: true })).toEqual([])
+    expect(await registered.candidates(session, { ...request, query: '员工', quoted: true })).toEqual([])
     expect(fetch).toHaveBeenCalledOnce()
+    // Plain @ queries also return matching knowledge bases, while swallowing fetch errors so @file/@session stays usable.
+    const plainRows = await registered.candidates(session, { ...request, query: '员工' })
+    expect(plainRows.map(row => row.name)).toEqual(['员工制度'])
+    fetch.mockImplementationOnce(() => Promise.resolve(new Response(null, { status: 403 })))
+    expect(await registered.candidates(session, { ...request, query: '未登录' })).toEqual([])
     fetch.mockImplementationOnce(() => Promise.resolve(new Response(null, { status: 403 })))
     await expect(registered.candidates(session, request)).rejects.toThrow('读取权限')
     await fiber.dispose()

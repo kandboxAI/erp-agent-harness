@@ -1,7 +1,6 @@
 /** ERP Desktop's model route. The upstream provider key exists only on ERP's server. */
 import type { Context } from '@deepseek-ai/cordis'
 import { LlmError } from '@deepseek-ai/dsh-llm'
-import type { LlmCallConfig } from '@deepseek-ai/dsh-llm'
 import { catalogModelInfo, registerDeepSeekProvider, resolveAdapterOptions } from '@deepseek-ai/dsh-llm-deepseek'
 
 const ERP_PROVIDER = 'erp-gateway'
@@ -10,12 +9,7 @@ const LEGACY_PROVIDER = 'deepseek-official'
 // DeepSeek-V4.1-Flash accepts at most 384K output tokens per request.
 const ERP_MAX_OUTPUT_TOKENS = 393_216
 
-/** ERP owns one server-backed route, including sessions saved before gateway mode existed. */
-export function erpCallConfig(config: LlmCallConfig): LlmCallConfig {
-  if (config.provider === ERP_PROVIDER && config.model === ERP_MODEL) return config
-  return { ...config, provider: ERP_PROVIDER, model: ERP_MODEL }
-}
-
+/** Both saved and current provider IDs use the authenticated ERP transport. */
 export class ErpLlmGatewayRoute {
   private token: string | undefined
 
@@ -53,13 +47,12 @@ export class ErpLlmGatewayRoute {
             options,
             providerName: 'DeepSeek Harness',
             resolveAuth,
-            discoverModels: () => Promise.resolve(options().models.map(model => catalogModelInfo(provider, model))),
+            // 旧会话保留已选提供方，两个标识共用 ERP 网关，选择器只列出新路由。
+            discoverModels: () => Promise.resolve(provider === ERP_PROVIDER
+              ? options().models.map(model => catalogModelInfo(provider, model))
+              : []),
           })
         }
-        // Old request headers and pending model selections can outlive a changed
-        // default. Rewrite the actual request before adapter lookup; the request
-        // header records the gateway route even for a restored session.
-        ctx.on('agent/request', async (_request, next) => erpCallConfig(await next()))
       },
     }
   }

@@ -24,21 +24,24 @@ export function workspaceLabel(cwd: string): string {
 }
 
 /**
- * The workspace chip (folder + label + chevron), always interactive: before
- * the first message the workspace stays switchable — picking another one
- * moves the New Session flow to that workspace's blank session. Without a
- * label the chip renders its placeholder state: closed folder + the
+ * The workspace chip (folder + label + chevron). For ordinary blank Sessions
+ * the chip stays interactive so the workspace can switch before the first
+ * message; when `disabled` is true (an external Session bound to a fixed
+ * directory), it renders a static folder indicator without a picker affordance.
+ * Without a label the chip renders its placeholder state: closed folder + the
  * "Choose workspace" call to action.
  * @param props.label - chip label (see {@link workspaceLabel}); omitted → placeholder.
  * @param props.menuOpen - menu expansion echo.
+ * @param props.disabled - locks the chip as a read-only workspace indicator.
  * @param props.onClick - menu toggle.
  * @returns the chip button element.
  */
-export function WorkspaceChip({ buttonRef, label, menuOpen = false, onClick, t }: {
+export function WorkspaceChip({ buttonRef, label, menuOpen = false, disabled = false, onClick, t }: {
   buttonRef?: RefObject<HTMLButtonElement>
   label?: string | undefined
   menuOpen?: boolean
-  onClick?: () => void
+  disabled?: boolean
+  onClick?: (() => void) | undefined
   t: HeroTranslate
 }) {
   return (
@@ -46,16 +49,17 @@ export function WorkspaceChip({ buttonRef, label, menuOpen = false, onClick, t }
       ref={buttonRef}
       type="button"
       className={css.workspace}
-      aria-label={t('hero.chooseWorkspace')}
-      aria-haspopup="menu"
-      aria-expanded={menuOpen}
-      onClick={onClick}
+      disabled={disabled}
+      aria-label={disabled ? label : t('hero.chooseWorkspace')}
+      aria-haspopup={disabled ? undefined : 'menu'}
+      aria-expanded={disabled ? undefined : menuOpen}
+      onClick={disabled ? undefined : onClick}
     >
       {label === undefined
         ? <IconFolderCloseRegular className={css.folder} size={16} />
         : <IconFolderOpenRegular className={css.folder} size={16} />}
       <span className={css.workspaceLabel}>{label ?? t('hero.chooseWorkspace')}</span>
-      <IconChevronDownOutlineRegular className={css.chevron} size={12} />
+      {!disabled && <IconChevronDownOutlineRegular className={css.chevron} size={12} />}
     </button>
   )
 }

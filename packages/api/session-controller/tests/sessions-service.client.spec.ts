@@ -1192,4 +1192,33 @@ describe('coverage tails (branch duals)', () => {
     expect(b.svc.binding(sid('ghost'))).toBeUndefined()
     expect(b.svc.binding(sid('s1'))).toBe(reference.binding)
   })
+
+  it('projects external session summaries with external=true, initialBlank, and cwd fallback', async ({ bench }) => {
+    const b = bench()
+    let localId: SessionId | undefined
+    const dispose = b.svc.registerExternal(sid('erp-shared-1'), {
+      title: '共享会话',
+      initialBlank: true,
+      cwd: '/DSH/Collaboration/base-1/共享资料',
+      executionSessionId: () => localId,
+      read: async () => ({ ok: true, value: { messages: [], hasMore: false, tailIndex: 0 } }),
+      send: async () => ({ ok: true, value: { accepted: true } }),
+    })
+    try {
+      expect(b.svc.list.getSnapshot().byId[sid('erp-shared-1')]).toMatchObject({
+        external: true,
+        blank: true,
+        cwd: '/DSH/Collaboration/base-1/共享资料',
+      })
+      localId = sid('local-1')
+      await feedList(b, [{ id: 'local-1', cwd: '/DSH/Collaboration/base-1/实际目录' }])
+      expect(b.svc.list.getSnapshot().byId[sid('erp-shared-1')]).toMatchObject({
+        external: true,
+        blank: true,
+        cwd: '/DSH/Collaboration/base-1/实际目录',
+      })
+    } finally {
+      dispose()
+    }
+  })
 })

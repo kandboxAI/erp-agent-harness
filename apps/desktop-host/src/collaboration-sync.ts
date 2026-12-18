@@ -6,13 +6,15 @@ import type { Context } from '@deepseek-ai/cordis'
 import { resolveDshHome } from '@deepseek-ai/dsh-home-paths'
 import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-session-query'
-import type { Agent } from '@deepseek-ai/dsh-agent'
-import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import type {} from '@deepseek-ai/dsh-agent'
+import { createUserMessage, lastAssistantStreamChunk, type UserMessage } from '@deepseek-ai/dsh-llm'
 import type { ErpDesktopTools } from './erp-desktop-tools.ts'
 
 type RemoteSession = {
   id: string
   title?: string
+  project_id?: string
+  can_chat?: boolean
   base_id?: string
   name?: string
   owner_auth_user_id: string
@@ -24,11 +26,23 @@ type TitleSourceKind = 'fallback' | 'provider' | 'user'
 type Binding = {
   local: SessionId
   remote: RemoteSession
+  usageCursor?: number
   cursor: number
+  contextCursor?: number
   turns?: Record<string, number>
   syncedTitle?: string
   syncedTitleKind?: TitleSourceKind
 }
+type SharedEventRow = {
+  readonly event_no: number
+  readonly author_snapshot: string
+  readonly content: string
+  readonly command_no?: string | undefined
+}
+const SHARED_EVENTS_PAGE_SIZE = 50
+const MAX_SHARED_CONTEXT_PAGES = 20
+const MAX_SHARED_CONTEXT_MESSAGES = 20
+const MAX_SHARED_CONTEXT_CHARS = 24_000
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
@@ -42,10 +56,6 @@ declare module '@deepseek-ai/cordis' {
       input: { readonly format: 'zip' | 'markdown'; readonly sessionId: SessionId; readonly request: Request },
       next: () => Promise<Response>,
     ): Promise<Response>
-    'workspace-files/resolve-scope'(
-      sessionId: SessionId,
-      next: () => Promise<{ readonly sessionId: SessionId; readonly workspaceRoot: string } | undefined>,
-    ): Promise<{ readonly sessionId: SessionId; readonly workspaceRoot: string } | undefined>
     'erp-collaboration/is-shared-session'(
       sessionId: string,
       next: () => Promise<boolean>,
@@ -86,6 +96,89 @@ function syncMessagePayload(localId: SessionId, event: SessionEvent): SyncMessag
     chunks.push({ content: part, commandNo: command(`message:${localId}:${event.seq}:${offset}`) })
   }
   return chunks.length === 0 ? undefined : { author: user ? 'user' : 'assistant', chunks }
+}
+
+interface CallUsage {
+  call_no: string
+  provider: string
+  model: string
+  turn_no: number
+  step_no: number
+  occurred_at: string
+  outcome: 'message' | 'attempt' | 'interrupted'
+  duration_ms?: number
+  input_tokens?: number
+  output_tokens?: number
+  cache_read_tokens?: number
+  cache_write_tokens?: number
+  reasoning_tokens?: number
+}
+
+/**
+ * Send each settled call once, including tool steps and retries, without stream content.
+ * @param binding - Saved message and usage offsets for this ERP session.
+ * @param events - Complete local log, including earlier route changes.
+ * @param send - Authenticated usage endpoint.
+ * @param save - Persist the acknowledged offset independently of the message cursor.
+ */
+export async function syncCallUsage<T extends Pick<Binding, 'local' | 'remote' | 'usageCursor'>>(
+  binding: T, events: readonly SessionEvent[], send: (body: object) => Promise<unknown>, save: (value: T) => Promise<void>,
+): Promise<void> {
+  const { local, remote } = binding
+  let route: { provider: string; model: string } | undefined
+  let start: number | undefined
+  let question: string | undefined
+  let calls: CallUsage[] = []
+  let through = -1
+  async function flush(commandNo: string | undefined): Promise<void> {
+    if (calls.length === 0) return
+    if (commandNo) {
+      for (let i = 0; i < calls.length; i += 100) {
+        await send({
+          session_id: remote.id, owner_auth_user_id: remote.owner_auth_user_id, tenant_id: remote.tenant_id,
+          command_no: commandNo, calls: calls.slice(i, i + 100),
+        })
+      }
+      await save({ ...binding, usageCursor: through })
+      binding.usageCursor = through
+    }
+    calls = []
+  }
+  for (const event of events) {
+    if (event.type === 'request/header') route = event.data.header.config
+    if (event.type === 'request/context') route = event.data
+    if (event.seq <= (binding.usageCursor ?? -1)) continue
+    if (event.type === 'turn/start' || event.type === 'turn/end') {
+      // 取消或失败时可能没有最终回复，明细归到本轮提问。
+      await flush(question)
+      question = undefined
+      start = undefined
+    }
+    if (event.type === 'user/message') question = syncMessagePayload(local, event)?.chunks[0]?.commandNo ?? question
+    // 重试等待不计入模型用时。
+    if (event.type === 'step/start' || (event.type as string) === 'llm/retry-started') start = event.time
+    if (event.type !== 'assistant/message' && event.type !== 'assistant/attempt') continue
+    const source = event.type === 'assistant/message' ? event.data.message.source : route
+    const usage = (event.type === 'assistant/message' ? event.data.usage : undefined)
+      ?? lastAssistantStreamChunk(event.data.stream, 'usage')?.usage
+    if (source) {
+      calls.push({
+        call_no: command(`usage:${local}:${event.seq}`), provider: source.provider, model: source.model,
+        turn_no: event.data.turn, step_no: event.data.step, occurred_at: new Date(event.time).toISOString(),
+        outcome: event.type === 'assistant/attempt' ? 'attempt' : event.data.interrupted ? 'interrupted' : 'message',
+        ...(start === undefined ? {} : { duration_ms: Math.max(0, event.time - start) }),
+        ...(usage && { input_tokens: usage.inputTokens, output_tokens: usage.outputTokens }),
+        ...(usage?.cacheReadTokens === undefined ? {} : { cache_read_tokens: usage.cacheReadTokens }),
+        ...(usage?.cacheWriteTokens === undefined ? {} : { cache_write_tokens: usage.cacheWriteTokens }),
+        ...(usage?.reasoningTokens === undefined ? {} : { reasoning_tokens: usage.reasoningTokens }),
+      })
+      through = event.seq
+    }
+    start = undefined
+    // 长回复只关联首段，避免按分片重复累计。
+    const reply = syncMessagePayload(local, event)?.chunks[0]
+    if (reply) await flush(reply.commandNo)
+  }
 }
 
 function deriveCommandTurns(localId: SessionId, events: readonly SessionEvent[]): Record<string, number> {
@@ -175,9 +268,12 @@ function sharedLibraryOf(binding: Binding, cwd: string | undefined): { readonly 
   return sharedLibraryFromPath(cwd)
 }
 
-function collaborationLibraryPrompt(library: { readonly baseId: string; readonly name: string }): string {
+function collaborationLibraryPrompt(library: { readonly baseId: string; readonly name: string }, projectId?: string): string {
   const safeName = library.name.replace(/[\r\n]+/gu, ' ').slice(0, 128)
   return [
+    ...(projectId && uuid.test(projectId)
+      ? [`当前协作项目「${safeName}」（project_id=${projectId}）。仅在当前成员权限内查询该项目，回答将对项目成员可见。`]
+      : []),
     '【当前共享协作知识库】',
     `当前会话归属于共享知识库「${safeName}」（knowledge_base_id=${library.baseId}）。`,
     `回答业务、资料、方案、素材或具体事实问题前，优先调用 erp_knowledge_search 并传入 knowledge_base_ids=["${library.baseId}"] 检索该共享知识库中已发布的文档；需要完整上下文时再用 erp_knowledge_read_document 补读。`,
@@ -192,15 +288,33 @@ export function registerCollaborationSync(ctx: Context, tools: ErpDesktopTools, 
   const bindings = new Map<SessionId, Binding>()
   const pending = new Set<SessionId>()
   const executionSessions = new Set<SessionId>()
-  const contextThrough = new Map<SessionId, number>()
+  const pendingContextCursors = new Map<string, { readonly local: SessionId; readonly eventNo: number }>()
+  const saveChains = new Map<SessionId, Promise<void>>()
 
-  async function save(binding: Binding): Promise<void> {
+  async function writeBindingFile(binding: Binding): Promise<void> {
     const path = fileOf(binding.local)
     await writeFile(path + '.tmp', JSON.stringify(binding))
     await rename(path + '.tmp', path)
   }
 
-  async function erp<T>(action: 'create' | 'sync' | 'title' | 'author' | 'events' | 'join' | 'export' | 'run', payload: object, signal: AbortSignal): Promise<T> {
+  async function persist(localId: SessionId, patch?: Partial<Binding>): Promise<void> {
+    const previous = saveChains.get(localId) ?? Promise.resolve()
+    const next = previous.catch(() => undefined).then(async () => {
+      const current = bindings.get(localId)
+      if (current === undefined) return
+      const snapshot: Binding = patch === undefined ? { ...current } : { ...current, ...patch }
+      await writeBindingFile(snapshot)
+      if (patch !== undefined) Object.assign(current, patch)
+    })
+    saveChains.set(localId, next)
+    try {
+      await next
+    } finally {
+      if (saveChains.get(localId) === next) saveChains.delete(localId)
+    }
+  }
+
+  async function erp<T>(action: 'create' | 'sync' | 'usage' | 'title' | 'author' | 'events' | 'join' | 'export' | 'run', payload: object, signal: AbortSignal): Promise<T> {
     const reply = await tools.request({
       kind: 'material-library', path: '/api/knowledge/material-library/collaboration-' + action,
       body: JSON.stringify(payload),
@@ -211,20 +325,33 @@ export function registerCollaborationSync(ctx: Context, tools: ErpDesktopTools, 
     return result.data
   }
 
-  async function queueSharedContext(agent: Agent, remoteId: string, signal: AbortSignal): Promise<void> {
-    const after = contextThrough.get(agent.id)
-    const history = await erp<{ event_no: number; author_snapshot: string; content: string }[]>(
-      'events', { session_id: remoteId, after }, signal)
+  async function fetchRemoteEventsSince(
+    remoteId: string,
+    after: number | undefined,
+    signal: AbortSignal,
+  ): Promise<SharedEventRow[]> {
+    if (after === undefined) {
+      const latest = await erp<SharedEventRow[]>('events', { session_id: remoteId }, signal)
+      signal.throwIfAborted()
+      return latest
+    }
+    const rows: SharedEventRow[] = []
+    let cursor = after
+    for (let page = 0; page < MAX_SHARED_CONTEXT_PAGES; page += 1) {
+      const batch = await erp<SharedEventRow[]>('events', { session_id: remoteId, after: cursor }, signal)
+      signal.throwIfAborted()
+      if (batch.length === 0) return rows
+      rows.push(...batch)
+      const last = batch.at(-1)
+      if (last === undefined || last.event_no <= cursor || batch.length < SHARED_EVENTS_PAGE_SIZE) {
+        return rows
+      }
+      cursor = last.event_no
+    }
+    // Fall back to the latest page when incremental history exceeds the page cap.
+    const tail = await erp<SharedEventRow[]>('events', { session_id: remoteId }, signal)
     signal.throwIfAborted()
-    const lastEvent = history.at(-1)
-    if (lastEvent === undefined) return
-    const context = history.slice(-20).map(row => `${row.author_snapshot}: ${row.content}`).join('\n').slice(-24_000)
-    // 与本次提问一起排入下一轮，不向正在执行的轮次插入消息。
-    agent.send(createUserMessage({
-      source: { kind: 'erp-shared-context' },
-      content: [{ type: 'text', text: '以下是已发布的共享聊天历史，仅供延续对话。\n' + context }],
-    }), 'next-turn', false)
-    contextThrough.set(agent.id, lastEvent.event_no)
+    return tail.filter(row => row.event_no > after)
   }
 
   ctx.inject(['connection', 'sessionQuery'], (scope) => {
@@ -259,7 +386,7 @@ export function registerCollaborationSync(ctx: Context, tools: ErpDesktopTools, 
       for (const id of executionSessions) agents?.get(id)?.cancel({ kind: 'user' })
       for (const id of [...runHeartbeats.keys()]) stopRunHeartbeat(id)
       executionSessions.clear()
-      contextThrough.clear()
+      pendingContextCursors.clear()
     }), 'erp-material-library: stop shared execution when the account changes')
     const ready = (async () => {
       await mkdir(root, { recursive: true })
@@ -300,10 +427,7 @@ export function registerCollaborationSync(ctx: Context, tools: ErpDesktopTools, 
           }, lifetime.signal)
         }
         // 网络中断或重启时重发同一编号，ERP 按编号去重。
-        const updated: Binding = { ...binding, cursor: event.seq, turns }
-        await save(updated)
-        binding.cursor = updated.cursor
-        binding.turns = turns
+        await persist(binding.local, { cursor: event.seq, turns })
       }
       const nextTitle = latestTitle(events)
       if (nextTitle !== undefined
@@ -316,13 +440,18 @@ export function registerCollaborationSync(ctx: Context, tools: ErpDesktopTools, 
             title: nextTitle.title,
             source_kind: nextTitle.kind,
           }, lifetime.signal)
-          const updated: Binding = { ...binding, syncedTitle: nextTitle.title, syncedTitleKind: nextTitle.kind }
-          await save(updated)
-          binding.syncedTitle = nextTitle.title
-          binding.syncedTitleKind = nextTitle.kind
+          await persist(binding.local, { syncedTitle: nextTitle.title, syncedTitleKind: nextTitle.kind })
         } catch {
           // 标题同步失败不阻断正文同步；下次事件或轮询会重试。
         }
+      }
+      if (binding.remote.project_id) {
+        await syncCallUsage(
+          binding,
+          events,
+          body => erp('usage', body, lifetime.signal),
+          value => persist(binding.local, value.usageCursor === undefined ? {} : { usageCursor: value.usageCursor }),
+        )
       }
     }
 
@@ -352,17 +481,76 @@ export function registerCollaborationSync(ctx: Context, tools: ErpDesktopTools, 
         draining = false
       }
     }
+    async function knownLocalCommands(binding: Binding): Promise<Set<string>> {
+      const known = new Set<string>(Object.keys(binding.turns ?? {}))
+      try {
+        const { events } = await scope.sessionQuery.readSession(binding.local)
+        for (const commandNo of Object.keys(deriveCommandTurns(binding.local, events))) {
+          known.add(commandNo)
+        }
+      } catch {
+        // Fall back to persisted binding turns if local log cannot be read right now.
+      }
+      return known
+    }
+
+    async function fetchSharedContextMessage(binding: Binding, signal: AbortSignal): Promise<UserMessage | undefined> {
+      const history = await fetchRemoteEventsSince(binding.remote.id, binding.contextCursor, signal)
+      signal.throwIfAborted()
+      const lastEvent = history.at(-1)
+      if (lastEvent === undefined) return undefined
+      const known = await knownLocalCommands(binding)
+      signal.throwIfAborted()
+      const unseen = history.filter(row => row.command_no === undefined || !known.has(row.command_no))
+      const context = unseen
+        .slice(-MAX_SHARED_CONTEXT_MESSAGES)
+        .map(row => `${row.author_snapshot}: ${row.content}`)
+        .join('\n')
+        .slice(-MAX_SHARED_CONTEXT_CHARS)
+      if (!context.trim()) {
+        const nextCursor = Math.max(binding.contextCursor ?? 0, lastEvent.event_no)
+        await persist(binding.local, { contextCursor: nextCursor })
+        return undefined
+      }
+      const message = createUserMessage({
+        source: { kind: 'erp-shared-context' },
+        content: [{
+          type: 'text',
+          text: '以下是共享会话中其他成员与 AI 助手已发布的新增聊天记录，仅供延续上下文并结合下一条用户消息作答：\n' + context,
+        }],
+      })
+      pendingContextCursors.set(message.id, { local: binding.local, eventNo: lastEvent.event_no })
+      return message
+    }
+
+    function clearPendingContextCursors(localId: SessionId): void {
+      for (const [messageId, entry] of pendingContextCursors) {
+        if (entry.local === localId) pendingContextCursors.delete(messageId)
+      }
+    }
+
     const flush = () => void drain().catch(() => { console.warn('无法读取 ERP 共享会话同步目录') })
     scope.effect(() => {
       const timer = setInterval(flush, 15_000)
       const off = scope.on('session/event', (session, event) => {
         const binding = bindings.get(session.id)
         if (!binding) return
+        if (event.type === 'user/message' && event.data.source.kind === 'erp-shared-context') {
+          const committed = pendingContextCursors.get(event.data.id)
+          if (committed !== undefined && committed.local === session.id) {
+            pendingContextCursors.delete(event.data.id)
+            const nextCursor = Math.max(binding.contextCursor ?? 0, committed.eventNo)
+            binding.contextCursor = nextCursor
+            void persist(session.id, { contextCursor: nextCursor }).catch(() => undefined)
+          }
+          return
+        }
         if (event.type === 'turn/start') {
           startRunHeartbeat(session.id, binding.remote.id)
           return
         }
         if (event.type === 'turn/end') {
+          clearPendingContextCursors(session.id)
           stopRunHeartbeat(session.id, binding.remote.id)
           pending.add(session.id)
           flush()
@@ -376,10 +564,27 @@ export function registerCollaborationSync(ctx: Context, tools: ErpDesktopTools, 
       return () => {
         clearInterval(timer)
         off()
+        pendingContextCursors.clear()
         for (const id of [...runHeartbeats.keys()]) stopRunHeartbeat(id)
         lifetime.abort()
       }
     }, 'erp-material-library: sync shared chats')
+    scope.effect(() => scope.on('agent/pre-step', async ({ agent, signal }, next) => {
+      const decision = await next()
+      if (decision.kind === 'reject') return decision
+      if (!decision.messages.some(message => message.source.kind === 'user')) return decision
+      await ready
+      const binding = bindings.get(agent.id)
+      if (binding === undefined) return decision
+      executionSessions.add(agent.id)
+      const requestSignal = AbortSignal.any([signal, lifetime.signal, executionAuth.signal])
+      const sharedContext = await fetchSharedContextMessage(binding, requestSignal)
+      if (sharedContext === undefined) return decision
+      return {
+        ...decision,
+        messages: [sharedContext, ...decision.messages],
+      }
+    }), 'erp-material-library: inject shared chat history before turn')
     scope.effect(() => scope.on('system-prompt/assemble', async (_assembly, context, next) => {
       const assembly = await next()
       if (context.agent === undefined) return assembly
@@ -394,7 +599,7 @@ export function registerCollaborationSync(ctx: Context, tools: ErpDesktopTools, 
         ...assembly,
         sections: [...assembly.sections, {
           name: 'erp:collaboration-library',
-          text: collaborationLibraryPrompt(library),
+          text: collaborationLibraryPrompt(library, binding.remote.project_id),
           interpolate: false,
         }],
       }
@@ -410,17 +615,22 @@ export function registerCollaborationSync(ctx: Context, tools: ErpDesktopTools, 
           await ready
           const member = await erp<Membership>('join', { session_id }, signal)
           signal.throwIfAborted()
+          if (member.can_chat === false) {
+            return Response.json({ code: 403, message: '当前项目为只读状态，仅可查看历史对话' }, { status: 403 })
+          }
           const path = collaborationWorkspacePath(member.base_id, member.name)
           const agents = scope.get('agents')
           if (local_id === undefined) {
             const owned = [...bindings.values()].find(item =>
               item.remote.id === member.id && item.remote.owner_auth_user_id === member.owner_auth_user_id
-              && item.remote.tenant_id === member.tenant_id && agents?.get(item.local) !== undefined)
-            const agent = owned === undefined ? undefined : agents?.get(owned.local)
-            if (owned !== undefined && agent !== undefined) {
-              await queueSharedContext(agent, member.id, signal)
-              executionSessions.add(owned.local)
-              return Response.json({ code: 0, data: { localId: owned.local } })
+              && item.remote.tenant_id === member.tenant_id)
+            if (owned !== undefined) {
+              const available = agents?.get(owned.local) !== undefined
+                || await scope.sessionQuery.readSession(owned.local).then(() => true, () => false)
+              if (available) {
+                executionSessions.add(owned.local)
+                return Response.json({ code: 0, data: { localId: owned.local } })
+              }
             }
             await mkdir(path, { recursive: true })
             return Response.json({ code: 0, data: { path } })
@@ -432,11 +642,10 @@ export function registerCollaborationSync(ctx: Context, tools: ErpDesktopTools, 
             || events.some(event => event.type === 'user/message' || event.type === 'assistant/message')) {
             return new Response(null, { status: 409 })
           }
-          const binding = { local, remote: member, cursor: 0 }
-          await save(binding)
+          const binding: Binding = { local, remote: member, cursor: 0, turns: {} }
+          await writeBindingFile(binding)
           bindings.set(local, binding)
           signal.throwIfAborted()
-          await queueSharedContext(agent, member.id, signal)
           executionSessions.add(local)
           return Response.json({ code: 0, data: { localId: local } })
         } catch {
@@ -499,6 +708,16 @@ export function registerCollaborationSync(ctx: Context, tools: ErpDesktopTools, 
     }), 'erp-material-library: shared session export')
     scope.effect(() => scope.on('session-log-export/resolve', async ({ format, sessionId, request }, next) => {
       await ready
+      if (sessionId.startsWith('erp-shared-')) {
+        const remoteId = sessionId.slice('erp-shared-'.length)
+        if (!uuid.test(remoteId)) return next()
+        if (request.method !== 'HEAD') {
+          for (const owned of bindings.values()) {
+            if (owned.remote.id === remoteId) await sync(owned).catch(() => undefined)
+          }
+        }
+        return exportSharedSession(remoteId, format, request.method, request.signal)
+      }
       const binding = bindings.get(sessionId)
       if (!binding) return next()
       if (request.method !== 'HEAD') {
@@ -581,9 +800,10 @@ export function registerCollaborationSync(ctx: Context, tools: ErpDesktopTools, 
             local,
             remote: { ...remote, base_id, name: basename(session.cwd) },
             cursor: 0,
+            contextCursor: 0,
             turns: {},
           }
-          await save(binding)
+          await writeBindingFile(binding)
           bindings.set(local, binding)
           return Response.json({ code: 0, data: { id: remote.id, title: remote.title ?? '' } })
         } catch {

@@ -286,6 +286,16 @@ it('proxies only the fixed personal-library delete action through the current ER
     '/api/knowledge/material-library/match-documents', '{"base_id":"01900000-0000-7000-8000-000000000001","file_names":["方案.docx"]}',
   )
   expect(matched.status).toBe(200)
+  const base = '01900000-0000-7000-8000-000000000001'
+  await manager.requestMaterialLibrary('/api/knowledge/material-library/find-shared',
+    JSON.stringify({ base_id: base, file_name: '方案 & 预算.docx', page: 1 }))
+  const lookup = calls.at(-1)!
+  expect(lookup.init.method).toBe('GET')
+  expect(new URL(lookup.url).pathname).toBe('/api/knowledge/document-page')
+  expect(Object.fromEntries(new URL(lookup.url).searchParams)).toEqual({
+    knowledge_base_id: base, query: '方案 & 预算.docx', page: '1',
+  })
+  await expect(manager.requestMaterialLibrary('/api/knowledge/material-library/find-shared', '{}')).rejects.toThrow()
   const revised = await manager.requestMaterialLibrary(
     '/api/knowledge/material-library/revise', '{"base_id":"01900000-0000-7000-8000-000000000001","document_id":"01900000-0000-7000-8000-000000000002"}',
   )
