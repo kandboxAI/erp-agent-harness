@@ -10,7 +10,7 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-function mockSyncFetch(handler: (action: string) => SharedFilesSyncState | Promise<Response>) {
+function mockSyncFetch(handler: (action: string) => SharedFilesSyncState | Response | Promise<Response>) {
   const actions: string[] = []
   const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
     if (!url.endsWith('/collaboration-file-sync')) throw new Error(`Unexpected url: ${url}`)
