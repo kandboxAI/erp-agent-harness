@@ -44,6 +44,7 @@ type RecordedUpload = {
 }
 
 type MatchEntry = {
+  readonly auto_sync?: boolean
   readonly file_name: string
   readonly matches: readonly MatchCandidate[]
   readonly local_content_sha256?: string | null
@@ -475,7 +476,14 @@ export function CollaborationDeliveryBanner(
         baseId: matched.base_id,
         baseName: matched.knowledge_base_name || resolved.baseName || '',
       }
+      // 自动队列由共享文件面板管理，避免手动按钮重复提交或误导用户。
       const initialRows = buildInitialRows(presented, matched.items, t)
+        .filter((_, index) => !matched.items[index]?.auto_sync)
+      if (initialRows.length === 0) {
+        setHidden(true)
+        setRows([])
+        return
+      }
       if (initialRows.length > 0 && initialRows.every(row => row.alreadySynced === true || row.dismissedUnchanged === true)) {
         setHidden(true)
         setTarget(resolvedTarget)

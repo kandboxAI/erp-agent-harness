@@ -1,3 +1,4 @@
+import { createFileSync } from './collaboration-files.ts'
 import { createHash } from 'node:crypto'
 import { mkdir, readFile, readdir, rename, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
@@ -282,8 +283,9 @@ function collaborationLibraryPrompt(library: { readonly baseId: string; readonly
   ].join('\n')
 }
 
-export function registerCollaborationSync(ctx: Context, tools: ErpDesktopTools, prefix: string): void {
+export function registerCollaborationSync(ctx: Context, tools: ErpDesktopTools, prefix: string, types: Record<string, string> = {}) {
   const root = join(resolveDshHome(), 'erp-collaboration', digest(new URL(tools.apiOrigin).origin))
+  const files = createFileSync(tools, root, types)
   const fileOf = (id: SessionId) => join(root, digest(id) + '.json')
   const bindings = new Map<SessionId, Binding>()
   const pending = new Set<SessionId>()
@@ -378,7 +380,10 @@ export function registerCollaborationSync(ctx: Context, tools: ErpDesktopTools, 
         }
       }, 45_000))
     }
+    const fileMembers = new Map<string, Membership>()
     scope.effect(() => tools.onAuthInvalidated(() => {
+      fileMembers.clear()
+      files.clear()
       executionAuth.abort()
       executionAuth = new AbortController()
       resolvedScopes = new Map()
@@ -388,6 +393,35 @@ export function registerCollaborationSync(ctx: Context, tools: ErpDesktopTools, 
       executionSessions.clear()
       pendingContextCursors.clear()
     }), 'erp-material-library: stop shared execution when the account changes')
+    scope.effect(() => scope.connection.fetch.register({
+      path: prefix + '/collaboration-file-sync', methods: ['POST'], requestBody: 'buffered',
+      async fetch(request) {
+        const signal = AbortSignal.any([request.signal, lifetime.signal, executionAuth.signal])
+        try {
+          const { session_id, action } = await request.json() as { session_id: string; action: string }
+          await ready
+          const binding = bindings.get(session_id as SessionId)
+          const remote = binding?.remote.id ?? session_id.replace(/^erp-shared-/u, '')
+          if (!uuid.test(remote)) return new Response(null, { status: 422 })
+          // 暂停只修改本机状态，断网时也应立即生效。
+          const cached = fileMembers.get(remote)
+          if (action === 'watch' && cached) await files.wait(cached, signal)
+          if (action === 'pause' && cached) {
+            const cwd = collaborationWorkspacePath(cached.base_id, cached.name)
+            const data = await files.run(cached, '', action, signal)
+            return Response.json({ code: 0, data: { ...data, baseId: cached.base_id, cwd } })
+          }
+          const member = await erp<Membership>('join', { session_id: remote }, signal)
+          signal.throwIfAborted()
+          if (binding && (member.owner_auth_user_id !== binding.remote.owner_auth_user_id
+            || member.tenant_id !== binding.remote.tenant_id)) return new Response(null, { status: 403 })
+          fileMembers.set(remote, member)
+          const cwd = collaborationWorkspacePath(member.base_id, member.name)
+          const data = await files.run(member, cwd, action, signal)
+          return Response.json({ code: 0, data: { ...data, watching: true, baseId: member.base_id, cwd } })
+        } catch { return new Response(null, { status: 503 }) }
+      },
+    }), 'erp-material-library: synchronize shared documents')
     const ready = (async () => {
       await mkdir(root, { recursive: true })
       for (const name of await readdir(root)) {
@@ -535,6 +569,13 @@ export function registerCollaborationSync(ctx: Context, tools: ErpDesktopTools, 
       const off = scope.on('session/event', (session, event) => {
         const binding = bindings.get(session.id)
         if (!binding) return
+        if ((event.type as string) === 'deliverables/presented' && binding.remote.base_id && binding.remote.name) {
+          const member = binding.remote as Membership
+          for (const file of (event.data as unknown as { files: { path: string }[] }).files) {
+            files.present(member, collaborationWorkspacePath(member.base_id, member.name), file.path)
+          }
+          return
+        }
         if (event.type === 'user/message' && event.data.source.kind === 'erp-shared-context') {
           const committed = pendingContextCursors.get(event.data.id)
           if (committed !== undefined && committed.local === session.id) {
@@ -566,6 +607,7 @@ export function registerCollaborationSync(ctx: Context, tools: ErpDesktopTools, 
         off()
         pendingContextCursors.clear()
         for (const id of [...runHeartbeats.keys()]) stopRunHeartbeat(id)
+        files.clear()
         lifetime.abort()
       }
     }, 'erp-material-library: sync shared chats')
@@ -897,4 +939,8 @@ export function registerCollaborationSync(ctx: Context, tools: ErpDesktopTools, 
       },
     }), 'erp-material-library: resolve shared library target for session')
   })
+  return (local: SessionId, name: string) => {
+    const member = bindings.get(local)?.remote
+    return Boolean(member?.base_id && files.queued(member as Membership, name))
+  }
 }

@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { MessageAuthor } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type { SharedNativeSessions } from './shared-native-session.ts'
+import { SharedFilesControl } from './SharedFilesDialog.tsx'
 import { materialRequest } from './material-library-request.ts'
 import css from './MaterialLibrary.module.css'
 
@@ -9,6 +10,9 @@ type Participant = { id: string; name: string; avatarUrl?: string }
 export type SharedChatParticipantsFace = {
   shared?: SharedNativeSessions
   onAccountChange?: ((listener: () => void) => () => void) | undefined
+  openFile?: ((sessionId: string, fileName: string) => void) | undefined
+  openLocalPath?: ((path: string, action: 'open' | 'reveal') => Promise<boolean>) | undefined
+  canOpenLocalPath?: (() => Promise<boolean>) | undefined
 }
 type Props = Pick<PropsRuntime<'conversation.session.header.actions'>, 'sessionId'>
   & PropsLocale<'erpWeb'> & InjectFace<SharedChatParticipantsFace>
@@ -30,14 +34,35 @@ function LocalChatMessageAuthor({ role, sessionId, useResource }: PropsRuntime<'
 
 type PeerRun = { readonly name: string; readonly is_self?: boolean }
 
-/** Show actual members and live peer execution status of a shared chat in its title bar. */
-export function SharedChatParticipants({ sessionId, t, shared, onAccountChange }: Props) {
+/** Show actual members, shared files control, and live peer execution status of a shared chat in its title bar. */
+export function SharedChatParticipants({
+  sessionId,
+  t,
+  shared,
+  onAccountChange,
+  openFile,
+  openLocalPath,
+  canOpenLocalPath,
+}: Props) {
   const [revision, setRevision] = useState(0)
+  const [desktopOpenReady, setDesktopOpenReady] = useState(false)
   const remoteId = shared?.remoteId(sessionId)
   const key = JSON.stringify([sessionId, revision])
   const [snapshot, setSnapshot] = useState<{ key: string; participants: Participant[] }>()
   const [peerRun, setPeerRun] = useState<{ key: string; name: string }>()
   useEffect(() => onAccountChange?.(() => setRevision(value => value + 1)), [onAccountChange])
+  useEffect(() => {
+    if (canOpenLocalPath === undefined) {
+      setDesktopOpenReady(false)
+      return
+    }
+    let cancelled = false
+    void canOpenLocalPath().then(
+      (available) => { if (!cancelled) setDesktopOpenReady(available) },
+      () => { if (!cancelled) setDesktopOpenReady(false) },
+    )
+    return () => { cancelled = true }
+  }, [canOpenLocalPath])
   useEffect(() => {
     const controller = new AbortController()
     let timer: ReturnType<typeof setTimeout> | undefined
@@ -92,8 +117,17 @@ export function SharedChatParticipants({ sessionId, t, shared, onAccountChange }
   }, [key, remoteId])
   const participants = snapshot?.key === key ? snapshot.participants : undefined
   const activePeer = peerRun?.key === key ? peerRun.name : undefined
-  if (!participants?.length && activePeer === undefined) return null
+  if (participants === undefined && remoteId === undefined && activePeer === undefined) return null
   return <div className={css.sharedChatParticipants} role="group" tabIndex={0} aria-label={t('collaborationParticipants')}>
+    <SharedFilesControl
+      key={key}
+      sessionId={sessionId}
+      t={t}
+      onOpenFile={openFile === undefined ? undefined : (name) => { openFile(sessionId, name) }}
+      onOpenLocalPath={openLocalPath}
+      canOpenLocalPath={desktopOpenReady}
+      onBaseResolved={(baseId) => { shared?.setBaseId(sessionId, baseId) }}
+    />
     {activePeer !== undefined && <span className={css.peerRunning} role="status">
       {t('collaborationPeerRunning', { name: activePeer })}
     </span>}

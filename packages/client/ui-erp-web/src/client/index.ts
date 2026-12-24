@@ -5,9 +5,11 @@ import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar/client'
 import type {} from '@deepseek-ai/dsh-api-session-controller/client'
+import type {} from '@deepseek-ai/dsh-api-session-controller/remote'
 import type {} from '@deepseek-ai/dsh-api-workspace-controller/client'
 import type {} from '@deepseek-ai/dsh-client-resources/client'
 import type {} from '@deepseek-ai/dsh-client-ui-chat/client'
+import type {} from '@deepseek-ai/dsh-client-ui-sidebar-documentpreview/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { Config } from '../config.ts'
 import { ErpPanel, type ErpPanelFace } from './ErpPanel.tsx'
@@ -49,6 +51,15 @@ export const inject = ['slots', 'locale', 'layout', 'sessions', 'uiConversation'
 
 const NS = 'erpWeb'
 const PANEL_ID = 'erp-web' as MainPanelId
+
+function encodeFileSegment(segment: string): string {
+  return encodeURIComponent(segment).replace(/%3A/gi, ':')
+}
+
+function sessionFileAddress(sessionId: string, path: string): string {
+  const normalized = path.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '')
+  return `dsh-resource://file/session/${encodeFileSegment(sessionId)}/${normalized.split('/').map(encodeFileSegment).join('/')}`
+}
 
 interface DesktopSessionBridge {
   readonly onErpPreviewInvalidated?: MaterialFace['onPreviewInvalidated']
@@ -146,7 +157,36 @@ export function apply(ctx: ClientContext): void {
       }, SharedFilePreview))
       workspace.slots.inject('conversation.session.header.actions', () => workspace.slots.register({
         name: 'conversation.session.header.actions', id: 'erp-shared-chat-participants', order: 5, locale: NS,
-        inject: (): SharedChatParticipantsFace => ({ shared, onAccountChange: onPreviewInvalidated }),
+        inject: (): SharedChatParticipantsFace => ({
+          shared,
+          onAccountChange: onPreviewInvalidated,
+          openFile: (sessionId, fileName) => {
+            const sidebarRight = workspace.get('sidebarRight')
+            if (sidebarRight === undefined) return
+            const targetId = workspace.sessions.externalExecutionSessionId?.(sessionId as SessionId) ?? sessionId
+            sidebarRight.openResource(sessionFileAddress(targetId, fileName))
+          },
+          canOpenLocalPath: async () => {
+            const remote = workspace.get('remote')
+            if (remote === undefined) return false
+            try {
+              const result = await remote.session.canOpenWorkspacePath()
+              return result.ok && result.value
+            } catch {
+              return false
+            }
+          },
+          openLocalPath: async (path, action) => {
+            const remote = workspace.get('remote')
+            if (remote === undefined) return false
+            try {
+              const result = await remote.session.openWorkspacePath(action === 'reveal' ? { path, action } : { path })
+              return result.ok
+            } catch {
+              return false
+            }
+          },
+        }),
       }, SharedChatParticipants))
       workspace.slots.inject('conversation.hero.frame', () => workspace.slots.register({
         name: 'conversation.hero.frame', id: 'erp-shared-chat-access', order: -100, locale: NS,
