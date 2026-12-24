@@ -84,7 +84,7 @@ export function registerMaterialLibrary(ctx: Context, tools: ErpDesktopTools): v
     authGeneration += 1
     authorizedBaseNames.clear()
   }), 'erp-material-library: clear caches on account change')
-  registerCollaborationSync(ctx, tools, prefix)
+  const isQueued = registerCollaborationSync(ctx, tools, prefix, types)
   ctx.inject(['connection'], (scope) => {
     scope.effect(() => scope.connection.fetch.register({
       path: prefix + '/collaboration-delivery-state', methods: ['POST'], requestBody: 'buffered',
@@ -429,6 +429,10 @@ export function registerMaterialLibrary(ctx: Context, tools: ErpDesktopTools): v
                     if (item !== undefined && meta !== undefined) {
                       item.local_content_sha256 = meta.local_content_sha256
                       item.recorded_upload = meta.recorded_upload
+                      const coord = matchDeliveries?.coords[index]
+                      if (coord && typeof item.file_name === 'string' && isQueued(coord.sessionId, item.file_name)) {
+                        item.auto_sync = true
+                      }
                     }
                   }
                   return Response.json(parsed, { headers: { 'cache-control': 'no-store' } })

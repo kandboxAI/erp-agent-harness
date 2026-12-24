@@ -204,7 +204,7 @@ export class ErpLlmCredentialManager {
     const materialLibraryPath = new RegExp(
       '^/api/knowledge/material-library/(mine|folder|save|match-personal|replace-personal|download|delete|delete-shared|preview-file|write-markdown|bases|shared|find-shared|contribute|match-documents|revise|read|'
       + 'shared-excel-link|shared-image-link|shared-document-link|'
-      + 'create-shared-markdown|edit-shared-markdown|save-shared-markdown|collaboration-(?:sessions|events|create|send|sync|title|author|participants|join|export|run))$', 'u',
+      + 'create-shared-markdown|edit-shared-markdown|save-shared-markdown|collaboration-(?:sessions|events|create|send|sync|title|author|participants|join|files|export|run))$', 'u',
     )
     if (!materialLibraryPath.test(path) || body === null || body.length > 28_000_000) throw new Error('桌面资料请求无效')
     const scopedCollaboration = path.endsWith('/collaboration-sync') || path.endsWith('/collaboration-author')
@@ -243,7 +243,7 @@ export class ErpLlmCredentialManager {
       throw new Error('ERP 登录已失效，请重新登录')
     }
     const contentResponse = path.endsWith('/preview-file') || path.endsWith('/edit-shared-markdown')
-    const limit = path.endsWith('/collaboration-export') ? 25_000_000
+    const limit = path.endsWith('/collaboration-files') ? 28_000_000 : path.endsWith('/collaboration-export') ? 25_000_000
       : path.endsWith('/collaboration-events') ? 3_000_000 : contentResponse ? 1_250_000 : 250_000
     if (raw.length > limit) {
       throw new Error('桌面资料响应过长')

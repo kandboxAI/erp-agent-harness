@@ -97,6 +97,12 @@ export function sharedNativeSessions(ctx: Context, options?: {
   return {
     remoteId: (id: string) => registered.get(id)?.remoteId,
     baseId: (id: string) => registered.get(id)?.baseId,
+    setBaseId: (id: string, baseId: string): void => {
+      const entry = registered.get(id)
+      if (entry === undefined || entry.baseId === baseId) return
+      entry.baseId = baseId
+      latestByBase.set(baseId, id as SessionId)
+    },
     latestForBase: (baseId: string) => latestByBase.get(baseId),
     author: (id: string, seq?: number, role?: 'user' | 'assistant'): SharedMessageAuthor | undefined => {
       if (seq === undefined) return undefined

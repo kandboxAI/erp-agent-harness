@@ -132,7 +132,8 @@
 
 .collaboration { grid-template-columns: minmax(0, 1fr); }
 .sharedChatParticipants { display: flex; align-items: center; gap: 10px; max-width: min(50vw, 480px); overflow-x: auto; color: var(--dsw-alias-label-secondary); }
-.sharedChatParticipants > * { flex: 0 0 auto; max-width: 140px; }
+.sharedChatParticipants > :not([data-shared-files-trigger]) { flex: 0 0 auto; max-width: 140px; }
+.sharedChatParticipants > [data-shared-files-trigger] { flex: 0 0 auto; }
 .peerRunning { font-size: 12px; color: var(--dsw-alias-label-secondary); white-space: nowrap; }
 .collaboration .heading h2 { font-weight: 500; }
 .collaborationList { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; }
