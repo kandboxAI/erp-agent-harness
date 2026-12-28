@@ -605,6 +605,7 @@ async function main(manifest: object): Promise<void> {
         if (request.kind === 'feedback-review') return erpLlm.reviewFeedback(request.body ?? null)
         if (request.kind === 'feedback-image') return erpLlm.uploadFeedbackImage(request.body ?? null)
         if (request.kind === 'material-library') return erpLlm.requestMaterialLibrary(request.path, request.body ?? null)
+        if (request.kind === 'material-upload') return erpLlm.requestMaterialUpload(request.path, request.body ?? null)
         if (request.kind === 'api') {
           const result = await erpLlm.requestErpApi(request.method ?? 'GET', request.path, request.body ?? null)
           return result

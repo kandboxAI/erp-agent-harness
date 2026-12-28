@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-client-connection'
 import type {} from '@deepseek-ai/dsh-host-webserver'
@@ -6,7 +7,7 @@ import type { SkillCandidate, SkillDefinition, SkillLookupOptions, SkillProvider
 import { FileSystemSkillProvider, type Config as FileSystemSkillConfig } from '@deepseek-ai/dsh-skill-filesystem'
 import z from '@deepseek-ai/schemastery'
 import { defineTool, type ToolRunContext } from '@deepseek-ai/dsh-tools'
-import { registerKnowledgeFiles } from './knowledge-files.ts'
+import { registerKnowledgeFiles, type UploadAttachment } from './knowledge-files.ts'
 import { withKnowledgeCitations } from './knowledge-citations.ts'
 
 declare module '@deepseek-ai/cordis' {
@@ -256,6 +257,10 @@ function selectedKnowledgeScope(exec: Pick<ToolRunContext, 'agent'>): SelectedKn
 /** Electron-owned channel that supplies ERP authentication without model-visible credentials. */
 export interface DesktopErpBridge {
   request(url: URL, init: RequestInit, signal: AbortSignal, options?: { readonly humanUi?: boolean }): Promise<Response>
+  uploadKnowledgeFile?(
+    attachment: { readonly fileName: string; readonly contentType: string; readonly bytes: Uint8Array },
+    signal: AbortSignal,
+  ): Promise<{ readonly fileId: string; readonly discard: () => Promise<void> }>
 }
 
 /**
@@ -769,7 +774,93 @@ function registerTools(ctx: Context, config: Config, desktopBridge?: DesktopErpB
     presentCall: args => ({ card: 'generic', title: '自动更新岗位共同记忆', kind: 'edit', rawInput: args }),
   })))
 
-  if (config.knowledgeFiles === true) registerKnowledgeFiles(ctx, executeApi, config.knowledgeDeliveryPrompt)
+  const uploadAttachment: UploadAttachment | undefined = desktopBridge !== undefined
+    ? (desktopBridge.uploadKnowledgeFile === undefined ? undefined : (attachment, exec) => {
+      if (desktopBridge.uploadKnowledgeFile === undefined) throw new Error('ERP 直传能力不可用')
+      return desktopBridge.uploadKnowledgeFile(attachment, exec.signal)
+    })
+    : async (attachment, exec) => {
+      const accessToken = token(exec.agent?.session.id)
+      const bodyBytes: Uint8Array<ArrayBuffer> = attachment.bytes.buffer instanceof ArrayBuffer
+        ? new Uint8Array(attachment.bytes.buffer, attachment.bytes.byteOffset, attachment.bytes.byteLength)
+        : Uint8Array.from(attachment.bytes)
+      const contentMd5 = createHash('md5').update(bodyBytes).digest('base64')
+      const authHeaders = { authorization: `Bearer ${accessToken}`, accept: 'application/json' }
+      const ticketRes = await fetchApi(new URL('/api/files/upload-tickets', baseUrl), {
+        method: 'POST',
+        headers: { ...authHeaders, 'content-type': 'application/json' },
+        body: JSON.stringify({
+          scene: 'knowledge_document',
+          file_name: attachment.fileName,
+          content_type: attachment.contentType,
+          file_size: bodyBytes.byteLength,
+          content_md5: contentMd5,
+        }),
+        redirect: 'error',
+      }, exec.signal)
+      const ticketParsed = await readResponse(ticketRes, config.maxResponseChars)
+      if (!ticketRes.ok || ticketParsed.truncated || !isRecord(ticketParsed.data) || ticketParsed.data.code !== 0
+        || !isRecord(ticketParsed.data.data) || typeof ticketParsed.data.data.id !== 'string' || !ticketParsed.data.data.id
+        || !isRecord(ticketParsed.data.data.upload)) {
+        throw new Error('ERP 文件上传凭证无效')
+      }
+      const fileId = ticketParsed.data.data.id
+      const upload = ticketParsed.data.data.upload
+      if (upload.method !== 'PUT' || typeof upload.url !== 'string' || !isRecord(upload.headers)) {
+        throw new Error('ERP 文件上传凭证无效')
+      }
+      const putHeaders: Record<string, string> = {}
+      for (const [key, value] of Object.entries(upload.headers)) {
+        if (typeof value !== 'string' || key.toLowerCase() === 'authorization') throw new Error('ERP 文件上传凭证无效')
+        putHeaders[key] = value
+      }
+      const discard = async (): Promise<void> => {
+        await fetch(new URL(`/api/files/${encodeURIComponent(fileId)}`, baseUrl), {
+          method: 'DELETE',
+          headers: authHeaders,
+          redirect: 'error',
+          signal: AbortSignal.timeout(5_000),
+        }).catch(() => undefined)
+      }
+      const target = new URL(upload.url, baseUrl)
+      if (target.username || target.password || target.hash || (target.origin !== baseUrl.origin && target.protocol !== 'https:')) {
+        await discard()
+        throw new Error('ERP 文件上传地址无效')
+      }
+      const putRes = await fetch(target.href, {
+        method: 'PUT',
+        headers: putHeaders,
+        body: bodyBytes,
+        credentials: 'omit',
+        redirect: 'error',
+        cache: 'no-store',
+        signal: AbortSignal.any([exec.signal, AbortSignal.timeout(180_000)]),
+      }).catch(async (error: unknown) => {
+        await discard()
+        throw error
+      })
+      if (!putRes.ok) {
+        await discard()
+        throw new Error('文件上传失败，请重试')
+      }
+      const completeRes = await fetchApi(new URL(`/api/files/${encodeURIComponent(fileId)}/complete`, baseUrl), {
+        method: 'POST',
+        headers: authHeaders,
+        redirect: 'error',
+      }, exec.signal).catch(async (error: unknown) => {
+        await discard()
+        throw error
+      })
+      if (!completeRes.ok) {
+        await discard()
+        throw new Error('文件上传校验失败，请重试')
+      }
+      return { fileId, discard }
+    }
+
+  if (config.knowledgeFiles === true) {
+    registerKnowledgeFiles(ctx, executeApi, config.knowledgeDeliveryPrompt, uploadAttachment)
+  }
 
   const apiTool = defineTool({
     name: 'erp_api',

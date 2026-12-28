@@ -586,3 +586,103 @@ it('injects only unseen collaborator messages in agent/pre-step and persists con
     await rm(root, { recursive: true, force: true })
   }
 })
+
+it('validates collaboration-file-sync upload payloads and forwards valid uploads', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-erp-sync-route-'))
+  vi.stubEnv('DSH_HOME', root)
+  vi.stubEnv('USERPROFILE', root)
+  vi.stubEnv('HOME', root)
+  const { writeFile } = await import('node:fs/promises')
+  const baseId = '0190f4c0-0000-7000-8000-000000000010'
+  const routes = new Map<string, ConnectionFetchRoute>()
+  const forwarded: string[] = []
+  class Connection extends Service {
+    fetch = { register: (route: ConnectionFetchRoute) => {
+      routes.set(route.path, route)
+      return () => { routes.delete(route.path) }
+    } }
+    constructor(ctx: Context) { super(ctx, 'connection') }
+  }
+  class SessionQuery extends Service {
+    constructor(ctx: Context) { super(ctx, 'sessionQuery') }
+    async readSession() { return { session: { cwd: '' }, events: [] } }
+  }
+  const bridge = new ErpDesktopTools('https://erp.example.com', (message) => {
+    const row = message as { requestId: string; kind: string; path: string; body: string }
+    forwarded.push(`${row.kind}:${row.path}`)
+    queueMicrotask(() => {
+      if (row.kind === 'material-upload') {
+        if (row.path === 'ticket') {
+          bridge.accept({
+            type: 'erp-tool-result', requestId: row.requestId, status: 200,
+            body: JSON.stringify({
+              code: 0,
+              data: { id: 'up-1', upload: { method: 'PUT', url: 'https://oss.example.com/u', headers: { 'Content-Type': 'text/plain' } } },
+            }),
+          })
+          return
+        }
+        bridge.accept({
+          type: 'erp-tool-result', requestId: row.requestId, status: 200,
+          body: JSON.stringify({ code: 0, data: { version_status_code: 'review' } }),
+        })
+        return
+      }
+      const data = row.path.endsWith('/collaboration-join')
+        ? { id: baseId, base_id: baseId, name: '共享资料', owner_auth_user_id: 'owner', tenant_id: 'tenant' }
+        : row.path.endsWith('/collaboration-files')
+          ? { items: [], cursor: '1' }
+          : row.path.endsWith('/match-documents')
+            ? { items: [{ matches: [] }] }
+            : {}
+      bridge.accept({
+        type: 'erp-tool-result', requestId: row.requestId, status: 200,
+        body: JSON.stringify({ code: 0, data }),
+      })
+    })
+  })
+  const ctx = new Context()
+  try {
+    await ctx.plugin(Connection)
+    await ctx.plugin(SessionQuery)
+    const fetcher = async () => new Response(null, { status: 200 })
+    registerCollaborationSync(ctx, bridge, '/material', { '.txt': 'text/plain' }, fetcher)
+    await vi.waitFor(() => expect(routes.has('/material/collaboration-file-sync')).toBe(true))
+    const callSync = (body: object) => routes.get('/material/collaboration-file-sync')!.fetch(new Request(
+      'https://dsh.local/material/collaboration-file-sync',
+      { method: 'POST', body: JSON.stringify(body) },
+    ))
+
+    expect((await callSync({ session_id: `erp-shared-${baseId}`, action: 'bogus' })).status).toBe(422)
+    expect((await callSync({ session_id: `erp-shared-${baseId}`, action: 'upload', files: [] })).status).toBe(422)
+    expect((await callSync({ session_id: `erp-shared-${baseId}`, action: 'upload', files: ['../secret.txt'] })).status).toBe(422)
+    expect((await callSync({ session_id: `erp-shared-${baseId}`, action: 'upload', files: ['a/b.txt'] })).status).toBe(422)
+    expect((await callSync({ session_id: `erp-shared-${baseId}`, action: 'upload', files: ['a\\b.txt'] })).status).toBe(422)
+    expect((await callSync({
+      session_id: `erp-shared-${baseId}`,
+      action: 'upload',
+      files: Array.from({ length: 51 }, (_, i) => `f-${i}.txt`),
+    })).status).toBe(422)
+
+    const initial = await callSync({ session_id: `erp-shared-${baseId}`, action: 'poll' })
+    expect(initial.status).toBe(200)
+    const cwd = collaborationWorkspacePath(baseId, '共享资料')
+    await writeFile(join(cwd, 'manual-route.txt'), 'route-content')
+    const uploaded = await callSync({
+      session_id: `erp-shared-${baseId}`,
+      action: 'upload',
+      files: ['manual-route.txt', 'manual-route.txt'],
+    })
+    expect(uploaded.status).toBe(200)
+    const payload = await uploaded.json() as { code: number; data: { rows: Array<{ name: string; status: string }> } }
+    expect(payload.code).toBe(0)
+    expect(payload.data.rows.find(row => row.name === 'manual-route.txt')?.status).toBe('待审核')
+    expect(forwarded).toContain('material-upload:ticket')
+    expect(forwarded).toContain('material-upload:finalize')
+    await rm(cwd, { recursive: true, force: true })
+  } finally {
+    await ctx.fiber.dispose()
+    vi.unstubAllEnvs()
+    await rm(root, { recursive: true, force: true })
+  }
+})

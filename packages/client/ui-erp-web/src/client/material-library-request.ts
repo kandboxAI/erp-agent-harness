@@ -33,6 +33,54 @@ export async function materialRequest<T>(action: string, body: object, signal?: 
   return reply.data as T
 }
 
+function encodeUploadMetadata(meta: Record<string, unknown>): string {
+  const bytes = new TextEncoder().encode(JSON.stringify(meta))
+  let binary = ''
+  for (let index = 0; index < bytes.length; index += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(index, index + 0x8000))
+  }
+  return btoa(binary).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/u, '')
+}
+
+/**
+ * Stream a selected local file to the Desktop Host as raw bytes with base64url metadata.
+ * @param action - Upload action registered by the Desktop Host.
+ * @param file - Browser File whose bytes are sent without Base64 expansion.
+ * @param meta - Small JSON metadata fields including `file_name` and `content_type`.
+ * @param signal - Cancels uploads for a closed or replaced view.
+ * @returns The successful response data.
+ */
+export async function materialUpload<T>(
+  action: 'save' | 'replace-personal' | 'contribute' | 'revise',
+  file: File,
+  meta: Record<string, unknown>,
+  signal?: AbortSignal,
+): Promise<T> {
+  const response = await fetch('/api/erp/material-library/' + action, {
+    method: 'POST',
+    cache: 'no-store',
+    headers: {
+      'content-type': 'application/octet-stream',
+      'x-erp-material-meta': encodeUploadMetadata(meta),
+    },
+    body: file,
+    ...(signal === undefined ? {} : { signal }),
+  })
+  let reply: { code?: number; data?: T; message?: string; detail?: string } | undefined
+  try {
+    reply = await response.json() as { code?: number; data?: T; message?: string; detail?: string }
+  } catch (_error) {
+    // Non-JSON responses still carry an HTTP status for callers to handle.
+  }
+  if (!response.ok || reply?.code !== 0) {
+    throw new MaterialRequestError(
+      reply?.message ?? (typeof reply?.detail === 'string' ? reply.detail : ''),
+      response.status,
+    )
+  }
+  return reply.data as T
+}
+
 const BASES_CACHE_TTL_MS = 30_000
 
 let basesInFlight: { readonly promise: Promise<readonly unknown[]>; readonly fetcher: typeof fetch } | undefined

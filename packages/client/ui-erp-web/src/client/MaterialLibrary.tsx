@@ -11,6 +11,7 @@ import { CloudUploadIcon, UploadReplaceIcon } from './MaterialLibraryEntry.tsx'
 import {
   invalidateMaterialBasesCache,
   materialRequest as request,
+  materialUpload,
   requestMaterialBases,
 } from './material-library-request.ts'
 import css from './MaterialLibrary.module.css'
@@ -271,19 +272,18 @@ function statusToneClass(tone: 'success' | 'active' | 'warning' | 'danger' | 'ne
           : undefined) ?? ''
 }
 
-async function fileBody(entry: Upload, t: PropsLocale<'erpWeb'>['t']): Promise<object> {
-  if (entry.delivery) return { delivery: entry.delivery }
-  if (entry.file_id) return { file_id: entry.file_id }
+async function submitMaterialEntry<T>(
+  action: 'save' | 'replace-personal' | 'contribute' | 'revise',
+  entry: Upload,
+  targetMeta: Record<string, unknown>,
+  t: PropsLocale<'erpWeb'>['t'],
+): Promise<T> {
+  if (entry.delivery) return request<T>(action, { ...targetMeta, delivery: entry.delivery })
+  if (entry.file_id) return request<T>(action, { ...targetMeta, file_id: entry.file_id })
   const file = entry.file
   if (!file || file.size === 0 || file.size > 20 * 1024 * 1024) throw new Error(t('libraryFileSize'))
-  const content = await new Promise<string>((resolve, reject) => {
-    const reader = new FileReader()
-    reader.onload = () => resolve(String(reader.result).split(',')[1] ?? '')
-    reader.onerror = () => reject(new Error(t('libraryReadUploadFailed')))
-    reader.readAsDataURL(file)
-  })
   const contentType = /\.md$/iu.test(file.name) ? 'text/markdown' : file.type || 'application/octet-stream'
-  return { file_name: file.name, content_type: contentType, content_base64: content }
+  return materialUpload<T>(action, file, { ...targetMeta, file_name: file.name, content_type: contentType })
 }
 
 /**
@@ -662,13 +662,11 @@ export function MaterialLibrary(props: InjectFace<MaterialFace> & PropsLocale<'e
         const selectedCandidate = choice === 'create'
           ? undefined
           : resolved.revisable.find(item => item.id === choice)
-        const body = await fileBody(entry, t)
         if (!targetBase) {
           if (selectedCandidate !== undefined) {
-            await request<Result>('replace-personal', {
-              ...body,
+            await submitMaterialEntry<Result>('replace-personal', entry, {
               target_file_id: selectedCandidate.id,
-            })
+            }, t)
             entries.push({
               kind: 'text',
               text: entry.name + ' · '
@@ -676,23 +674,21 @@ export function MaterialLibrary(props: InjectFace<MaterialFace> & PropsLocale<'e
                 + ' · ' + t('libraryPrivate'),
             })
           } else {
-            await request<Result>('save', { ...body, folder_id: targetFolderId })
+            await submitMaterialEntry<Result>('save', entry, { folder_id: targetFolderId }, t)
             entries.push({ kind: 'text', text: entry.name + ' · ' + t('libraryPrivate') })
           }
           continue
         }
         const result = selectedCandidate !== undefined
-          ? await request<Result>('revise', {
-            ...body,
+          ? await submitMaterialEntry<Result>('revise', entry, {
             base_id: targetBase.id,
             document_id: selectedCandidate.id,
             base_source_hash_snapshot: selectedCandidate.base_source_hash_snapshot ?? '',
-          })
-          : await request<Result>('contribute', {
-            ...body,
+          }, t)
+          : await submitMaterialEntry<Result>('contribute', entry, {
             base_id: targetBase.id,
             folder_id: targetFolderId,
-          })
+          }, t)
         const nextVersionNo = selectedCandidate !== undefined
           ? selectedCandidate.current_version_no + 1
           : result.version_no
@@ -743,24 +739,22 @@ export function MaterialLibrary(props: InjectFace<MaterialFace> & PropsLocale<'e
     setReplacing(true)
     setReplaceError('')
     try {
-      const body = await fileBody({ file: replaceFile, name: replaceFile.name }, t)
+      const entry = { file: replaceFile, name: replaceFile.name }
       if (replaceTarget.kind === 'personal') {
-        await request<Result>('replace-personal', {
-          ...body,
+        await submitMaterialEntry<Result>('replace-personal', entry, {
           target_file_id: replaceTarget.id,
-        })
+        }, t)
         setNotice(
           replaceFile.name + ' · '
           + t('collaborationDeliveryRevise', { version: replaceTarget.currentVersionNo + 1 })
           + ' · ' + t('libraryPrivate'),
         )
       } else {
-        const result = await request<Result>('revise', {
-          ...body,
+        const result = await submitMaterialEntry<Result>('revise', entry, {
           base_id: replaceTarget.baseId,
           document_id: replaceTarget.id,
           base_source_hash_snapshot: replaceTarget.baseSourceHashSnapshot,
-        })
+        }, t)
         const nextVersionNo = replaceTarget.currentVersionNo + 1
         const versionTag = t('collaborationDeliveryRevise', { version: nextVersionNo }) + ' · '
         const statusText = status(result, t)

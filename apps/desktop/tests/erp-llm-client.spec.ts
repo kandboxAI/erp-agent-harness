@@ -517,3 +517,137 @@ it('falls back to base64 revise on older backend, discards orphans on failure, a
     expect(requests.some(req => req.init.method === 'DELETE' && req.url.endsWith('/api/files/tmp-1'))).toBe(true)
   } finally { manager.clear() }
 })
+
+it('handles control-only material-upload steps and validates collaboration download_url', async () => {
+  const { createHash } = await import('node:crypto')
+  const bytes = Buffer.from('direct-control-bytes')
+  const contentMd5 = createHash('md5').update(bytes).digest('base64')
+  const baseId = '01900000-0000-7000-8000-000000000001'
+  const docId = '01900000-0000-7000-8000-000000000002'
+  let uploadUrl = 'https://oss-cn-beijing.aliyuncs.com/signed-put'
+  let downloadUrl = '/api/files/local/tok_123'
+  const requests: { url: string; init: RequestInit }[] = []
+  const fetcher = vi.fn(async (url: string, init: RequestInit) => {
+    requests.push({ url, init })
+    if (url.endsWith('/api/llm-gateway/credential')) {
+      return Response.json({ code: 0, data: { access_token: 'gateway-token', expires_in: 600 } })
+    }
+    if (url.endsWith('/api/files/upload-tickets')) {
+      return Response.json({
+        code: 0,
+        data: {
+          id: 'file-ctrl-1',
+          upload: { method: 'PUT', url: uploadUrl, headers: { 'Content-Type': 'application/pdf', 'Content-MD5': contentMd5 } },
+        },
+      })
+    }
+    if (url.endsWith('/api/files/file-ctrl-1/complete')) {
+      return Response.json({ code: 0, data: { id: 'file-ctrl-1' } })
+    }
+    if (init.method === 'DELETE') {
+      return Response.json({ code: 0, data: { deleted: true } })
+    }
+    if (url.includes('/api/knowledge/material-library/collaboration-files')) {
+      return Response.json({ code: 0, data: { id: docId, download_url: downloadUrl, file_size: 12 } })
+    }
+    return Response.json({ code: 0, data: { id: docId } })
+  })
+  const manager = new ErpLlmCredentialManager('https://erp.example.com', fetcher, () => {})
+  try {
+    await manager.bind('erp-access-token-123456')
+
+    for (const [action, bindKey, scene] of [
+      ['contribute', 'uploaded_file_id', 'knowledge_document'],
+      ['revise', 'uploaded_file_id', 'knowledge_document'],
+      ['save', 'file_id', 'knowledge_personal_file'],
+      ['replace-personal', 'file_id', 'knowledge_personal_file'],
+    ] as const) {
+      requests.length = 0
+      const ticket = await manager.requestMaterialUpload('ticket', JSON.stringify({
+        action,
+        file_name: '方案.pdf',
+        content_type: 'application/pdf',
+        file_size: bytes.length,
+        content_md5: contentMd5,
+      }))
+      expect(ticket.status).toBe(200)
+      expect(JSON.parse(ticket.body)).toEqual({
+        code: 0,
+        data: {
+          id: 'file-ctrl-1',
+          upload: { method: 'PUT', url: uploadUrl, headers: { 'Content-Type': 'application/pdf', 'Content-MD5': contentMd5 } },
+          bind_key: bindKey,
+        },
+      })
+      expect(JSON.parse(bodyText(requests.find(req => req.url.endsWith('/api/files/upload-tickets'))!.init))).toMatchObject({ scene })
+
+      const finalized = await manager.requestMaterialUpload('finalize', JSON.stringify({
+        action,
+        file_id: 'file-ctrl-1',
+        payload: { base_id: baseId, document_id: docId, content_base64: 'SHOULD_BE_STRIPPED', delivery: { seq: 1 } },
+      }))
+      expect(finalized.status).toBe(200)
+      const bindReq = requests.find(req => req.url.endsWith(`/api/knowledge/material-library/${action}`))!
+      const bindBody = JSON.parse(bodyText(bindReq.init)) as Record<string, unknown>
+      expect(bindBody).toEqual({ base_id: baseId, document_id: docId, [bindKey]: 'file-ctrl-1' })
+      expect(requests.some(req => req.init.method === 'PUT')).toBe(false)
+    }
+
+    requests.length = 0
+    const completed = await manager.requestMaterialUpload('complete', JSON.stringify({ file_id: 'file-ctrl-1' }))
+    expect(completed.status).toBe(200)
+    expect(requests.some(req => req.init.method === 'POST' && req.url.endsWith('/api/files/file-ctrl-1/complete'))).toBe(true)
+
+    requests.length = 0
+    const discarded = await manager.requestMaterialUpload('discard', JSON.stringify({ file_id: 'file-ctrl-1' }))
+    expect(discarded.status).toBe(200)
+    expect(requests.some(req => req.init.method === 'DELETE' && req.url.endsWith('/api/files/file-ctrl-1'))).toBe(true)
+
+    await expect(manager.requestMaterialUpload('unknown', '{}')).rejects.toThrow('无效')
+    await expect(manager.requestMaterialUpload('ticket', JSON.stringify({
+      action: 'contribute',
+      file_name: 'huge.pdf',
+      content_type: 'application/pdf',
+      file_size: 20 * 1024 * 1024 + 1,
+      content_md5: contentMd5,
+    }))).rejects.toThrow('无效')
+
+    uploadUrl = 'http://evil.example.com/put'
+    requests.length = 0
+    await expect(manager.requestMaterialUpload('ticket', JSON.stringify({
+      action: 'contribute',
+      file_name: '方案.pdf',
+      content_type: 'application/pdf',
+      file_size: bytes.length,
+      content_md5: contentMd5,
+    }))).rejects.toThrow('上传地址无效')
+    expect(requests.some(req => req.init.method === 'DELETE' && req.url.endsWith('/api/files/file-ctrl-1'))).toBe(true)
+
+    downloadUrl = '/api/files/local/tok_123'
+    const localReply = await manager.requestMaterialLibrary(
+      '/api/knowledge/material-library/collaboration-files',
+      JSON.stringify({ session_id: baseId, document_id: docId, prefer_url: true }),
+    )
+    expect(JSON.parse(localReply.body).data.download_url).toBe('https://erp.example.com/api/files/local/tok_123')
+
+    downloadUrl = 'https://oss-cn-beijing.aliyuncs.com/file.pdf?Signature=abc'
+    const ossReply = await manager.requestMaterialLibrary(
+      '/api/knowledge/material-library/collaboration-files',
+      JSON.stringify({ session_id: baseId, document_id: docId, prefer_url: true }),
+    )
+    expect(JSON.parse(ossReply.body).data.download_url).toBe(downloadUrl)
+
+    for (const badUrl of [
+      'http://oss.example.com/file.pdf',
+      'https://user:pass@oss.example.com/file.pdf',
+      'https://oss.example.com/file.pdf#frag',
+      '/api/files/local/tok_123?extra=1',
+    ]) {
+      downloadUrl = badUrl
+      await expect(manager.requestMaterialLibrary(
+        '/api/knowledge/material-library/collaboration-files',
+        JSON.stringify({ session_id: baseId, document_id: docId, prefer_url: true }),
+      )).rejects.toThrow('下载地址无效')
+    }
+  } finally { manager.clear() }
+})
