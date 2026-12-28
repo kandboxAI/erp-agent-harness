@@ -6,7 +6,12 @@ import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import SkillRegistry from '@deepseek-ai/dsh-skill'
 import type { IndexInjection } from '@deepseek-ai/dsh-host-webserver'
 import { expect, it, vi } from 'vitest'
-import { ErpDesktopTools, installErpDesktopTools } from '../src/erp-desktop-tools.ts'
+import {
+  ERP_FILE_TRANSFER_TIMEOUT_MS,
+  ErpDesktopRequestTimeoutError,
+  ErpDesktopTools,
+  installErpDesktopTools,
+} from '../src/erp-desktop-tools.ts'
 
 const enabledHarnessPlugins = ['erp.data', 'erp.navigation']
 const capabilitiesBody = (enabled: string[]): string => JSON.stringify({
@@ -184,4 +189,44 @@ it('rejects an unsupported ERP protocol version before exposing capabilities', a
       body: JSON.stringify({ code: 0, data: { protocol_version: 2, capabilities: enabledHarnessPlugins } }) }) })
   })
   await expect(bridge.enabledErpCapabilities(new AbortController().signal)).rejects.toThrow('目录响应无效')
+})
+
+it('uses default 32s timeout and honors custom file-transfer timeout', async () => {
+  vi.useFakeTimers()
+  try {
+    const sent: Array<{ requestId: string }> = []
+    const bridge = new ErpDesktopTools('https://erp.example.com', (message) => {
+      sent.push(message as { requestId: string })
+    })
+
+    const defaultReq = bridge.request({ kind: 'api', method: 'GET', path: '/api/ping' }, new AbortController().signal)
+    const defaultExpect = expect(defaultReq).rejects.toSatisfy(
+      (error: unknown) => error instanceof ErpDesktopRequestTimeoutError && error.message === 'ERP 客户端未及时响应',
+    )
+    await vi.advanceTimersByTimeAsync(31_999)
+    await vi.advanceTimersByTimeAsync(1)
+    await defaultExpect
+
+    const slowSuccessReq = bridge.request(
+      { kind: 'material-library', path: '/api/knowledge/material-library/contribute', body: '{}' },
+      new AbortController().signal,
+      ERP_FILE_TRANSFER_TIMEOUT_MS,
+    )
+    const slowSuccessId = sent.at(-1)!.requestId
+    await vi.advanceTimersByTimeAsync(60_000)
+    bridge.accept({ type: 'erp-tool-result', requestId: slowSuccessId, status: 200, body: '{"code":0}' })
+    await expect(slowSuccessReq).resolves.toMatchObject({ status: 200 })
+
+    const slowTimeoutReq = bridge.request(
+      { kind: 'material-library', path: '/api/knowledge/material-library/contribute', body: '{}' },
+      new AbortController().signal,
+      ERP_FILE_TRANSFER_TIMEOUT_MS,
+    )
+    const slowTimeoutExpect = expect(slowTimeoutReq).rejects.toBeInstanceOf(ErpDesktopRequestTimeoutError)
+    await vi.advanceTimersByTimeAsync(32_000)
+    await vi.advanceTimersByTimeAsync(ERP_FILE_TRANSFER_TIMEOUT_MS - 32_000)
+    await slowTimeoutExpect
+  } finally {
+    vi.useRealTimers()
+  }
 })
