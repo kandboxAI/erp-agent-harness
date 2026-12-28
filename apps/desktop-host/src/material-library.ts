@@ -5,7 +5,11 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-api-workspace-files'
 import type {} from '@deepseek-ai/dsh-session-query'
 import type { SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
-import type { ErpDesktopTools } from './erp-desktop-tools.ts'
+import {
+  ERP_FILE_TRANSFER_TIMEOUT_MS,
+  ErpDesktopRequestTimeoutError,
+  type ErpDesktopTools,
+} from './erp-desktop-tools.ts'
 import { createMaterialPreview } from './material-preview.ts'
 import { collaborationWorkspacePath, registerCollaborationSync } from './collaboration-sync.ts'
 import { createDeliveryStateStore, type DeliveryStateRecord } from './collaboration-delivery-state.ts'
@@ -15,6 +19,7 @@ const uuid = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/iu
 const sha256Re = /^[\da-f]{64}$/iu
 const maxBytes = 20 * 1024 * 1024
 const baseNameCacheTtlMs = 60_000
+const fileTransferActions = new Set<string>(['save', 'replace-personal', 'contribute', 'revise'])
 
 type DeliveryCoordinate = { readonly sessionId: SessionId; readonly seq: SessionSeq; readonly index: number }
 
@@ -405,7 +410,11 @@ export function registerMaterialLibrary(ctx: Context, tools: ErpDesktopTools): v
                 return { local_content_sha256: sha256, recorded_upload: recorded }
               }))
             const basesGeneration = action === 'bases' ? authGeneration : -1
-            const reply = await tools.request({ kind: 'material-library', path: '/api/knowledge/material-library/' + action, body }, request.signal)
+            const reply = await tools.request(
+              { kind: 'material-library', path: '/api/knowledge/material-library/' + action, body },
+              request.signal,
+              fileTransferActions.has(action) ? ERP_FILE_TRANSFER_TIMEOUT_MS : undefined,
+            )
             if (reply.error || reply.status === undefined || reply.body === undefined) {
               return Response.json({ message: reply.error ?? '未收到 ERP 确认' }, { status: 502 })
             }
@@ -506,7 +515,16 @@ export function registerMaterialLibrary(ctx: Context, tools: ErpDesktopTools): v
               headers: { 'content-type': 'application/json', 'cache-control': 'no-store' } })
           } catch (error) {
             if (request.signal.aborted) throw error
+            if (error instanceof ErpDesktopRequestTimeoutError) {
+              console.error(`[erp-material-library] ${action} timed out`)
+              return Response.json({ message: '知识库请求超时，文件较大或网络较慢，请稍后重试' }, { status: 504 })
+            }
             // 本地文件错误可能包含路径，只返回可以操作的提示。
+            const code = typeof error === 'object' && error !== null && 'code' in error ? String(error.code) : undefined
+            console.error(`[erp-material-library] ${action} failed`, {
+              name: error instanceof Error ? error.name : typeof error,
+              ...(code === undefined ? {} : { code }),
+            })
             return Response.json({ message: '知识库操作未完成，请检查文件是否仍在原位置、大小是否在 20 MB 内及 ERP 登录状态' }, { status: 422 })
           }
         },

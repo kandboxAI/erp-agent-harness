@@ -9,7 +9,7 @@ import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-session-query'
 import type {} from '@deepseek-ai/dsh-agent'
 import { createUserMessage, lastAssistantStreamChunk, type UserMessage } from '@deepseek-ai/dsh-llm'
-import type { ErpDesktopTools } from './erp-desktop-tools.ts'
+import { ERP_FILE_TRANSFER_TIMEOUT_MS, type ErpDesktopTools } from './erp-desktop-tools.ts'
 
 type RemoteSession = {
   id: string
@@ -320,7 +320,7 @@ export function registerCollaborationSync(ctx: Context, tools: ErpDesktopTools, 
     const reply = await tools.request({
       kind: 'material-library', path: '/api/knowledge/material-library/collaboration-' + action,
       body: JSON.stringify(payload),
-    }, signal)
+    }, signal, action === 'export' ? ERP_FILE_TRANSFER_TIMEOUT_MS : undefined)
     if (reply.error || reply.status !== 200 || reply.body === undefined) throw new Error('ERP 共享会话未确认')
     const result = JSON.parse(reply.body) as { code: number; data: T }
     if (result.code !== 0) throw new Error('ERP 共享会话未确认')

@@ -21,6 +21,18 @@ const NAVIGATION_PLUGIN_KEY = 'erp-navigation'
 const DATA_CAPABILITY = 'erp.data'
 const NAVIGATION_CAPABILITY = 'erp.navigation'
 const AI_CAPABILITIES_PATH = '/api/plugins/ai-capabilities'
+const DEFAULT_ERP_REQUEST_TIMEOUT_MS = 32_000
+
+/** Timeout for authenticated ERP requests carrying full file uploads or downloads (up to 20 MiB Base64). */
+export const ERP_FILE_TRANSFER_TIMEOUT_MS = 180_000
+
+/** Raised when Electron main does not answer an ERP IPC request before its deadline. */
+export class ErpDesktopRequestTimeoutError extends Error {
+  constructor(message = 'ERP 客户端未及时响应') {
+    super(message)
+    this.name = 'ErpDesktopRequestTimeoutError'
+  }
+}
 
 function silentPositionMemory(request: GenerateOptions): boolean {
   const lastInput = request.messages.findLastIndex(message => message.role === 'user')
@@ -106,15 +118,17 @@ export class ErpDesktopTools {
    * Send an authenticated request through main, which validates the allowed ERP target.
    * @param payload - fixed-target API or authorized navigation request.
    * @param signal - cancellation for this pending desktop request.
+   * @param timeoutMs - optional positive safe integer deadline in milliseconds.
    * @returns the main-process response, or a rejection on cancellation or timeout.
    */
-  request(payload: object, signal: AbortSignal): Promise<ToolReply> {
+  request(payload: object, signal: AbortSignal, timeoutMs = DEFAULT_ERP_REQUEST_TIMEOUT_MS): Promise<ToolReply> {
     const requestId = randomUUID()
+    const effectiveTimeoutMs = Number.isSafeInteger(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_ERP_REQUEST_TIMEOUT_MS
     return new Promise((resolve, reject) => {
       if (signal.aborted) { reject(new Error('ERP 操作已取消')); return }
       const cleanup = (): void => { signal.removeEventListener('abort', abort); clearTimeout(timer); this.pending.delete(requestId) }
       const abort = (): void => { cleanup(); reject(new Error('ERP 操作已取消')) }
-      const timer = setTimeout(() => { cleanup(); reject(new Error('ERP 客户端未及时响应')) }, 32_000)
+      const timer = setTimeout(() => { cleanup(); reject(new ErpDesktopRequestTimeoutError()) }, effectiveTimeoutMs)
       signal.addEventListener('abort', abort, { once: true })
       this.pending.set(requestId, { resolve: (value) => { cleanup(); resolve(value) }, reject, timer })
       this.send({ type: 'erp-tool-request', requestId, ...payload })

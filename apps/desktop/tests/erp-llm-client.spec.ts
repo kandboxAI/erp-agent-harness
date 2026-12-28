@@ -317,3 +317,203 @@ it('proxies only the fixed personal-library delete action through the current ER
   await expect(manager.requestMaterialLibrary('/api/knowledge/material-library/anything', '{}')).rejects.toThrow('无效')
   manager.clear()
 })
+
+const bodyText = (init: RequestInit): string => typeof init.body === 'string' ? init.body : ''
+
+it('uploads material-library files directly to signed OSS without sending base64 or ERP token to storage', async () => {
+  const requests: { url: string; init: RequestInit }[] = []
+  const bytes = Buffer.from('fake-pptx-binary-content')
+  const fetcher = vi.fn(async (url: string, init: RequestInit) => {
+    requests.push({ url, init })
+    if (url.endsWith('/api/llm-gateway/credential')) {
+      return Response.json({ code: 0, data: { access_token: 'gateway-token', expires_in: 600 } })
+    }
+    if (url.endsWith('/api/files/upload-tickets')) {
+      return Response.json({
+        code: 0,
+        data: {
+          id: 'file-1',
+          upload: {
+            method: 'PUT',
+            url: 'https://oss-cn-beijing.aliyuncs.com/signed-pptx',
+            headers: { 'Content-Type': 'application/vnd.openxmlformats-officedocument.presentationml.presentation', 'Content-MD5': 'md5' },
+          },
+        },
+      })
+    }
+    if (init.method === 'PUT') return new Response(null, { status: 200 })
+    if (url.endsWith('/api/files/file-1/complete')) return Response.json({ code: 0, data: { id: 'file-1' } })
+    if (url.endsWith('/api/knowledge/material-library/contribute')) {
+      return Response.json({ code: 0, data: { id: 'doc-1', document_name: '汇报.pptx' } })
+    }
+    if (url.endsWith('/api/knowledge/material-library/save') || url.endsWith('/api/knowledge/material-library/replace-personal')) {
+      return Response.json({ code: 0, data: { id: 'personal-1', file_name: '汇报.pptx' } })
+    }
+    return new Response(null, { status: 404 })
+  })
+  const manager = new ErpLlmCredentialManager('https://erp.example.com', fetcher, () => {})
+  try {
+    await manager.bind('erp-access-token-123456')
+    const baseId = '01900000-0000-7000-8000-000000000001'
+    const contribute = await manager.requestMaterialLibrary(
+      '/api/knowledge/material-library/contribute',
+      JSON.stringify({
+        base_id: baseId,
+        folder_id: null,
+        file_name: '汇报.pptx',
+        content_type: 'application/octet-stream',
+        content_base64: bytes.toString('base64'),
+      }),
+    )
+    expect(contribute.status).toBe(200)
+    const ticketReq = requests.find(req => req.url.endsWith('/api/files/upload-tickets'))!
+    expect(JSON.parse(bodyText(ticketReq.init))).toMatchObject({
+      scene: 'knowledge_document',
+      file_name: '汇报.pptx',
+      content_type: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+      file_size: bytes.length,
+    })
+    expect(bodyText(ticketReq.init)).not.toContain('content_base64')
+    const putReq = requests.find(req => req.init.method === 'PUT')!
+    expect(putReq.url).toBe('https://oss-cn-beijing.aliyuncs.com/signed-pptx')
+    expect(new Headers(putReq.init.headers).has('authorization')).toBe(false)
+    expect(putReq.init.body).toEqual(bytes)
+    const bindReq = requests.find(req => req.url.endsWith('/api/knowledge/material-library/contribute'))!
+    expect(JSON.parse(bodyText(bindReq.init))).toEqual({
+      base_id: baseId,
+      folder_id: null,
+      uploaded_file_id: 'file-1',
+    })
+
+    requests.length = 0
+    const saved = await manager.requestMaterialLibrary(
+      '/api/knowledge/material-library/save',
+      JSON.stringify({
+        folder_id: null,
+        file_name: '汇报.pptx',
+        content_type: 'application/octet-stream',
+        content_base64: bytes.toString('base64'),
+      }),
+    )
+    expect(saved.status).toBe(200)
+    expect(JSON.parse(bodyText(requests.find(req => req.url.endsWith('/api/files/upload-tickets'))!.init))).toMatchObject({
+      scene: 'knowledge_personal_file',
+      content_type: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    })
+    expect(JSON.parse(bodyText(requests.find(req => req.url.endsWith('/api/knowledge/material-library/save'))!.init))).toEqual({
+      folder_id: null,
+      file_id: 'file-1',
+    })
+
+    requests.length = 0
+    const replaced = await manager.requestMaterialLibrary(
+      '/api/knowledge/material-library/replace-personal',
+      JSON.stringify({
+        target_file_id: '01900000-0000-7000-8000-000000000009',
+        file_name: '汇报.pptx',
+        content_type: 'application/octet-stream',
+        content_base64: bytes.toString('base64'),
+      }),
+    )
+    expect(replaced.status).toBe(200)
+    expect(JSON.parse(bodyText(requests.find(req => req.url.endsWith('/api/files/upload-tickets'))!.init))).toMatchObject({
+      scene: 'knowledge_personal_file',
+    })
+    expect(JSON.parse(bodyText(requests.find(req => req.url.endsWith('/api/knowledge/material-library/replace-personal'))!.init))).toEqual({
+      target_file_id: '01900000-0000-7000-8000-000000000009',
+      file_id: 'file-1',
+    })
+  } finally { manager.clear() }
+})
+
+it('falls back to base64 revise on older backend, discards orphans on failure, and blocks non-HTTPS storage', async () => {
+  const bytes = Buffer.from('revision-bytes')
+  const baseId = '01900000-0000-7000-8000-000000000001'
+  const docId = '01900000-0000-7000-8000-000000000002'
+  let mode: 'legacy-422' | 'conflict-409' | 'insecure-url' = 'legacy-422'
+  const requests: { url: string; init: RequestInit }[] = []
+  const fetcher = vi.fn(async (url: string, init: RequestInit) => {
+    requests.push({ url, init })
+    if (url.endsWith('/api/llm-gateway/credential')) {
+      return Response.json({ code: 0, data: { access_token: 'gateway-token', expires_in: 600 } })
+    }
+    if (url.endsWith('/api/files/upload-tickets')) {
+      return Response.json({
+        code: 0,
+        data: {
+          id: 'tmp-1',
+          upload: {
+            method: 'PUT',
+            url: mode === 'insecure-url' ? 'http://evil.example.com/put' : 'https://oss-cn-beijing.aliyuncs.com/put',
+            headers: { 'Content-Type': 'application/pdf', 'Content-MD5': 'md5' },
+          },
+        },
+      })
+    }
+    if (init.method === 'PUT') return new Response(null, { status: 200 })
+    if (url.endsWith('/api/files/tmp-1/complete')) return Response.json({ code: 0, data: { id: 'tmp-1' } })
+    if (init.method === 'DELETE') return Response.json({ code: 0, data: { deleted: true } })
+    if (url.endsWith('/api/knowledge/material-library/revise')) {
+      const payload = JSON.parse(bodyText(init)) as Record<string, unknown>
+      if ('uploaded_file_id' in payload && mode === 'legacy-422') {
+        return Response.json({ detail: 'extra forbidden: uploaded_file_id' }, { status: 422 })
+      }
+      if (mode === 'conflict-409') {
+        return Response.json({ message: 'duplicate' }, { status: 409 })
+      }
+      return Response.json({ code: 0, data: { id: docId } })
+    }
+    return new Response(null, { status: 404 })
+  })
+  const manager = new ErpLlmCredentialManager('https://erp.example.com', fetcher, () => {})
+  try {
+    await manager.bind('erp-access-token-123456')
+
+    mode = 'legacy-422'
+    requests.length = 0
+    const fallback = await manager.requestMaterialLibrary(
+      '/api/knowledge/material-library/revise',
+      JSON.stringify({
+        base_id: baseId,
+        document_id: docId,
+        file_name: '方案.pdf',
+        content_type: 'application/pdf',
+        content_base64: bytes.toString('base64'),
+      }),
+    )
+    expect(fallback.status).toBe(200)
+    expect(requests.some(req => req.init.method === 'DELETE' && req.url.endsWith('/api/files/tmp-1'))).toBe(true)
+    const lastRevise = requests.filter(req => req.url.endsWith('/api/knowledge/material-library/revise')).at(-1)!
+    expect(JSON.parse(bodyText(lastRevise.init))).toMatchObject({ content_base64: bytes.toString('base64') })
+
+    mode = 'conflict-409'
+    requests.length = 0
+    const conflict = await manager.requestMaterialLibrary(
+      '/api/knowledge/material-library/revise',
+      JSON.stringify({
+        base_id: baseId,
+        document_id: docId,
+        file_name: '方案.pdf',
+        content_type: 'application/pdf',
+        content_base64: bytes.toString('base64'),
+      }),
+    )
+    expect(conflict.status).toBe(409)
+    expect(requests.some(req => req.init.method === 'DELETE' && req.url.endsWith('/api/files/tmp-1'))).toBe(true)
+
+    mode = 'insecure-url'
+    requests.length = 0
+    await expect(manager.requestMaterialLibrary(
+      '/api/knowledge/material-library/revise',
+      JSON.stringify({
+        base_id: baseId,
+        document_id: docId,
+        file_name: '方案.pdf',
+        content_type: 'application/pdf',
+        content_base64: bytes.toString('base64'),
+      }),
+    )).rejects.toThrow('上传地址无效')
+    expect(requests.some(req => req.init.method === 'PUT')).toBe(false)
+    expect(requests.some(req => req.init.method === 'DELETE' && req.url.endsWith('/api/files/tmp-1'))).toBe(true)
+  } finally { manager.clear() }
+})

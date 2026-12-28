@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { watch, type FSWatcher } from 'node:fs'
 import { lstat, mkdir, readFile, realpath, rename, unlink, writeFile } from 'node:fs/promises'
 import { basename, extname, join, relative, resolve } from 'node:path'
-import type { ErpDesktopTools } from './erp-desktop-tools.ts'
+import { ERP_FILE_TRANSFER_TIMEOUT_MS, type ErpDesktopTools } from './erp-desktop-tools.ts'
 
 type Doc = { id: string; name: string; sha256: string; version: number; baseline: string }
 type Row = {
@@ -172,8 +172,13 @@ export function createFileSync(tools: ErpDesktopTools, root: string, types: Reco
       }
       async function request<T>(action: string, body: object): Promise<T> {
         check()
-        const reply = await tools.request({ kind: 'material-library', path: '/api/knowledge/material-library/' + action,
-          body: JSON.stringify(body) }, signal)
+        const isFileTransfer = action === 'contribute' || action === 'revise'
+          || (action === 'collaboration-files' && 'document_id' in body)
+        const reply = await tools.request(
+          { kind: 'material-library', path: '/api/knowledge/material-library/' + action, body: JSON.stringify(body) },
+          signal,
+          isFileTransfer ? ERP_FILE_TRANSFER_TIMEOUT_MS : undefined,
+        )
         check()
         if (reply.status !== 200 || !reply.body) throw new Error('同步请求失败')
         const result = JSON.parse(reply.body)
