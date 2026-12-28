@@ -283,9 +283,15 @@ function collaborationLibraryPrompt(library: { readonly baseId: string; readonly
   ].join('\n')
 }
 
-export function registerCollaborationSync(ctx: Context, tools: ErpDesktopTools, prefix: string, types: Record<string, string> = {}) {
+export function registerCollaborationSync(
+  ctx: Context,
+  tools: ErpDesktopTools,
+  prefix: string,
+  types: Record<string, string> = {},
+  fetcher: typeof fetch = fetch,
+) {
   const root = join(resolveDshHome(), 'erp-collaboration', digest(new URL(tools.apiOrigin).origin))
-  const files = createFileSync(tools, root, types)
+  const files = createFileSync(tools, root, types, fetcher)
   const fileOf = (id: SessionId) => join(root, digest(id) + '.json')
   const bindings = new Map<SessionId, Binding>()
   const pending = new Set<SessionId>()
@@ -398,7 +404,30 @@ export function registerCollaborationSync(ctx: Context, tools: ErpDesktopTools, 
       async fetch(request) {
         const signal = AbortSignal.any([request.signal, lifetime.signal, executionAuth.signal])
         try {
-          const { session_id, action } = await request.json() as { session_id: string; action: string }
+          const { session_id, action, files: rawFiles } = await request.json() as {
+            session_id?: unknown
+            action?: unknown
+            files?: unknown
+          }
+          if (typeof session_id !== 'string' || typeof action !== 'string'
+            || !['poll', 'watch', 'pause', 'enable', 'refresh', 'upload'].includes(action)) {
+            return new Response(null, { status: 422 })
+          }
+          let uploadNames: string[] | undefined
+          if (action === 'upload') {
+            if (!Array.isArray(rawFiles) || rawFiles.length < 1 || rawFiles.length > 50) {
+              return new Response(null, { status: 422 })
+            }
+            const unique = new Set<string>()
+            for (const item of rawFiles) {
+              if (typeof item !== 'string' || item.length === 0 || basename(item) !== item
+                || item.includes('/') || item.includes('\\') || item === '.' || item === '..') {
+                return new Response(null, { status: 422 })
+              }
+              unique.add(item)
+            }
+            uploadNames = [...unique]
+          }
           await ready
           const binding = bindings.get(session_id as SessionId)
           const remote = binding?.remote.id ?? session_id.replace(/^erp-shared-/u, '')
@@ -417,7 +446,7 @@ export function registerCollaborationSync(ctx: Context, tools: ErpDesktopTools, 
             || member.tenant_id !== binding.remote.tenant_id)) return new Response(null, { status: 403 })
           fileMembers.set(remote, member)
           const cwd = collaborationWorkspacePath(member.base_id, member.name)
-          const data = await files.run(member, cwd, action, signal)
+          const data = await files.run(member, cwd, action, signal, uploadNames)
           return Response.json({ code: 0, data: { ...data, watching: true, baseId: member.base_id, cwd } })
         } catch { return new Response(null, { status: 503 }) }
       },

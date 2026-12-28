@@ -11,6 +11,24 @@ import { makeTranslate } from '../../../test-support/client-runtime/src/translat
 
 afterEach(() => { cleanup(); vi.unstubAllGlobals() })
 
+function decodeMaterialRequest(init?: RequestInit): Record<string, unknown> {
+  const headers = new Headers(init?.headers)
+  const encoded = headers.get('x-erp-material-meta')
+  if (init?.body instanceof File || encoded !== null) {
+    expect(headers.get('content-type')).toBe('application/octet-stream')
+    expect(init?.body).toBeInstanceOf(File)
+    expect(encoded).not.toBeNull()
+    const base64 = encoded!.replaceAll('-', '+').replaceAll('_', '/')
+    const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4)
+    const binary = atob(padded)
+    const bytes = Uint8Array.from(binary, ch => ch.charCodeAt(0))
+    const decoded = JSON.parse(new TextDecoder().decode(bytes)) as Record<string, unknown>
+    expect(decoded).not.toHaveProperty('content_base64')
+    return decoded
+  }
+  return JSON.parse(typeof init?.body === 'string' ? init.body : '{}') as Record<string, unknown>
+}
+
 it('replaces the original local chat with authorized shared history after an account switch', async () => {
   const fetcher = vi.fn()
     .mockResolvedValueOnce(Response.json({ code: 0, data: { kind: 'local' } }))
@@ -81,7 +99,7 @@ it('renders only knowledge libraries that have shared conversations as collapsib
       })
     }
     if (url.endsWith('/collaboration-sessions')) {
-      const payload = JSON.parse(typeof init?.body === 'string' ? init.body : '{}') as { base_id?: string }
+      const payload = decodeMaterialRequest(init) as { base_id?: string }
       expect(payload.base_id).toBe(activeBaseId)
       return Response.json({
         code: 0,
@@ -139,7 +157,7 @@ it('falls back to filtering libraries by collaboration sessions when has_collabo
       })
     }
     if (url.endsWith('/collaboration-sessions')) {
-      const payload = JSON.parse(typeof init?.body === 'string' ? init.body : '{}') as { base_id?: string }
+      const payload = decodeMaterialRequest(init) as { base_id?: string }
       if (payload.base_id === undefined) {
         return Response.json({
           code: 0,
@@ -320,7 +338,7 @@ it('revises an existing shared document instead of creating a duplicate when upl
   const calls: Array<{ action: string; body: Record<string, unknown> }> = []
   const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
     const action = url.split('/').at(-1) ?? ''
-    const body = JSON.parse(typeof init?.body === 'string' ? init.body : '{}') as Record<string, unknown>
+    const body = decodeMaterialRequest(init)
     calls.push({ action, body })
     if (action === 'bases') {
       return Response.json({
@@ -682,7 +700,7 @@ it('defaults the upload destination to the owning collaboration library when ope
       })
     }
     if (action === 'collaboration-target') {
-      targetRequests.push(JSON.parse(typeof init?.body === 'string' ? init.body : '{}') as Record<string, unknown>)
+      targetRequests.push(decodeMaterialRequest(init))
       return Response.json({ code: 0, data: { baseId: referenceBaseId, baseName: '资料·操作手册' } })
     }
     if (action === 'local') return Response.json({ code: 0, data: [] })
@@ -882,7 +900,7 @@ it('detects duplicate personal files on import and supports overwriting or savin
   const calls: Array<{ action: string; body: Record<string, unknown> }> = []
   const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
     const action = url.split('/').at(-1) ?? ''
-    const body = JSON.parse(typeof init?.body === 'string' ? init.body : '{}') as Record<string, unknown>
+    const body = decodeMaterialRequest(init)
     calls.push({ action, body })
     if (action === 'bases' || action === 'local') return Response.json({ code: 0, data: [] })
     if (action === 'mine') {
@@ -966,7 +984,7 @@ it('overwrites personal and shared rows directly via the inline overwrite dialog
   const calls: Array<{ action: string; body: Record<string, unknown> }> = []
   const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
     const action = url.split('/').at(-1) ?? ''
-    const body = JSON.parse(typeof init?.body === 'string' ? init.body : '{}') as Record<string, unknown>
+    const body = decodeMaterialRequest(init)
     calls.push({ action, body })
     if (action === 'bases') {
       return Response.json({
@@ -1102,7 +1120,7 @@ it('defaults import destination to the current shared library and previews dupli
   const calls: Array<{ action: string; body: Record<string, unknown> }> = []
   const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
     const action = url.split('/').at(-1) ?? ''
-    const body = JSON.parse(typeof init?.body === 'string' ? init.body : '{}') as Record<string, unknown>
+    const body = decodeMaterialRequest(init)
     calls.push({ action, body })
     if (action === 'bases') {
       return Response.json({

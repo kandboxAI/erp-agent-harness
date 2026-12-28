@@ -16,6 +16,7 @@ import {
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 import type { ErpWebLocaleKey } from './locales.ts'
+import { CloudUploadIcon } from './MaterialLibraryEntry.tsx'
 import { materialRequest } from './material-library-request.ts'
 import css from './SharedFilesDialog.module.css'
 
@@ -26,6 +27,8 @@ export type SharedFileRow = {
   readonly version?: number | undefined
   readonly documentId?: string | undefined
   readonly localExists?: boolean | undefined
+  readonly localOnly?: boolean | undefined
+  readonly canUpload?: boolean | undefined
   readonly size?: number | undefined
   readonly updatedAt?: number | undefined
 }
@@ -41,12 +44,12 @@ export type SharedFilesSyncState = {
   readonly rows?: readonly SharedFileRow[] | undefined
 }
 
-type SyncAction = 'poll' | 'watch' | 'pause' | 'enable' | 'refresh'
-type FilterMode = 'all' | 'attention' | 'synced'
+type SyncAction = 'poll' | 'watch' | 'pause' | 'enable' | 'refresh' | 'upload'
+type FilterMode = 'all' | 'attention' | 'local' | 'synced'
 type BadgeTone = 'success' | 'active' | 'warning' | 'danger' | 'neutral'
 
 type StatusClassification = {
-  readonly category: 'synced' | 'attention'
+  readonly category: 'synced' | 'attention' | 'local'
   readonly tone: BadgeTone
   readonly badgeKey: ErpWebLocaleKey
   readonly priority: 0 | 1 | 2
@@ -55,15 +58,17 @@ type StatusClassification = {
 }
 
 const PAGE_SIZE = 30
+const MAX_UPLOAD_BATCH = 50
+const EMPTY_UPLOADING: ReadonlySet<string> = new Set()
 
-function classifyRowStatus(raw: string): StatusClassification {
+function classifyRowStatus(raw: string, localOnly?: boolean): StatusClassification {
   if (/^\u5df2\u540c\u6b65$/u.test(raw)) {
     return { category: 'synced', tone: 'success', badgeKey: 'sharedFilesBadgeSynced', priority: 2, showDetail: false, isConflict: false }
   }
   if (/\u51b2\u7a81|\u540c\u540d/u.test(raw)) {
     return { category: 'attention', tone: 'danger', badgeKey: 'sharedFilesBadgeConflict', priority: 0, showDetail: true, isConflict: true }
   }
-  if (/\u63d0\u4ea4\u5931\u8d25|\u540c\u6b65\u5931\u8d25/u.test(raw)) {
+  if (/\u63d0\u4ea4\u5931\u8d25|\u540c\u6b65\u5931\u8d25|\u65e0\u4e0a\u4f20\u6743\u9650/u.test(raw)) {
     return { category: 'attention', tone: 'danger', badgeKey: 'sharedFilesBadgeFailed', priority: 0, showDetail: true, isConflict: false }
   }
   if (/\u672c\u5730\u6587\u4ef6\u4e0d\u5b58\u5728/u.test(raw)) {
@@ -74,6 +79,36 @@ function classifyRowStatus(raw: string): StatusClassification {
   }
   if (/\u672c\u5730\u5df2\u79fb\u9664/u.test(raw)) {
     return { category: 'attention', tone: 'warning', badgeKey: 'sharedFilesBadgeRemoved', priority: 1, showDetail: true, isConflict: false }
+  }
+  if (/^\u4ec5\u672c\u5730/u.test(raw) || localOnly === true) {
+    if (/\u53ea\u8bfb/u.test(raw)) {
+      return {
+        category: 'local',
+        tone: 'warning',
+        badgeKey: 'sharedFilesBadgeReadOnly',
+        priority: 1,
+        showDetail: true,
+        isConflict: false,
+      }
+    }
+    if (/\u8d85\u8fc7|\u7a7a\u6587\u4ef6|\u4e0d\u53ef\u4e0a\u4f20/u.test(raw)) {
+      return {
+        category: 'local',
+        tone: 'neutral',
+        badgeKey: 'sharedFilesBadgeLocalOnly',
+        priority: 1,
+        showDetail: true,
+        isConflict: false,
+      }
+    }
+    return {
+      category: 'local',
+      tone: 'active',
+      badgeKey: 'sharedFilesBadgeLocalOnly',
+      priority: 1,
+      showDetail: raw !== '\u4ec5\u672c\u5730\uff0c\u672a\u4e0a\u4f20',
+      isConflict: false,
+    }
   }
   if (/\u53ea\u8bfb/u.test(raw)) {
     return { category: 'attention', tone: 'warning', badgeKey: 'sharedFilesBadgeReadOnly', priority: 1, showDetail: true, isConflict: false }
@@ -161,8 +196,9 @@ export function SharedFilesControl({
   const [state, setState] = useState<SharedFilesSyncState>({ enabled: true })
   const [loaded, setLoaded] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
+  const [uploadingNames, setUploadingNames] = useState<ReadonlySet<string>>(EMPTY_UPLOADING)
   const [error, setError] = useState(false)
-  const [request, setRequest] = useState<{ action: SyncAction; seq: number }>({ action: 'poll', seq: 0 })
+  const [request, setRequest] = useState<{ action: SyncAction; seq: number; files?: readonly string[] }>({ action: 'poll', seq: 0 })
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState<FilterMode>('all')
   const [page, setPage] = useState(1)
@@ -174,11 +210,12 @@ export function SharedFilesControl({
   useEffect(() => {
     const controller = new AbortController()
     let timer: ReturnType<typeof setTimeout> | undefined
-    async function run(action: SyncAction) {
+    async function run(action: SyncAction, files?: readonly string[]) {
       try {
         const next = await materialRequest<SharedFilesSyncState>('collaboration-file-sync', {
           session_id: sessionId,
           action,
+          ...(files !== undefined && files.length > 0 ? { files } : {}),
         }, controller.signal)
         if (controller.signal.aborted) return
         if (next.baseId) onBaseResolvedRef.current?.(next.baseId)
@@ -194,9 +231,13 @@ export function SharedFilesControl({
               rows: next.rows ?? (next.enabled ? old.rows : []),
             }))
         }
-        if (!next.busy) setRefreshing(false)
+        if (!next.busy) {
+          setRefreshing(false)
+          setUploadingNames(EMPTY_UPLOADING)
+        }
         if (!next.enabled) {
           setRefreshing(false)
+          setUploadingNames(EMPTY_UPLOADING)
           return
         }
         // Host 在文件变更稳定或 15 秒到期后响应，界面切换会中止等待。
@@ -208,11 +249,12 @@ export function SharedFilesControl({
         if (controller.signal.aborted) return
         setLoaded(true)
         setRefreshing(false)
+        setUploadingNames(EMPTY_UPLOADING)
         setError(true)
       }
       timer = setTimeout(() => { void run('poll') }, 15_000)
     }
-    void run(request.action)
+    void run(request.action, request.files)
     return () => {
       controller.abort()
       clearTimeout(timer)
@@ -222,7 +264,7 @@ export function SharedFilesControl({
   const classifiedRows = useMemo(() => {
     const rows = state.rows ?? []
     return rows
-      .map(row => ({ row, info: classifyRowStatus(row.status) }))
+      .map(row => ({ row, info: classifyRowStatus(row.status, row.localOnly) }))
       .sort((left, right) => {
         if (left.info.priority !== right.info.priority) return left.info.priority - right.info.priority
         return left.row.name.localeCompare(right.row.name, undefined, { numeric: true, sensitivity: 'base' })
@@ -234,19 +276,32 @@ export function SharedFilesControl({
     () => classifiedRows.filter(entry => entry.info.category === 'attention').length,
     [classifiedRows],
   )
-  const syncedCount = totalCount - attentionCount
+  const localCount = useMemo(
+    () => classifiedRows.filter(entry => entry.info.category === 'local').length,
+    [classifiedRows],
+  )
+  const syncedCount = useMemo(
+    () => classifiedRows.filter(entry => entry.info.category === 'synced').length,
+    [classifiedRows],
+  )
+  const uploadableLocalNames = useMemo(
+    () => classifiedRows.filter(entry => entry.row.canUpload === true).map(entry => entry.row.name),
+    [classifiedRows],
+  )
   const hasErrorRow = useMemo(
     () => classifiedRows.some(entry => entry.info.tone === 'danger'),
     [classifiedRows],
   )
+  const effectiveFilter: FilterMode = filter === 'local' && localCount === 0 ? 'all' : filter
 
   const trimmedQuery = deferredQuery.trim().toLowerCase()
   const filteredRows = useMemo(() => classifiedRows.filter((entry) => {
-    if (filter === 'attention' && entry.info.category !== 'attention') return false
-    if (filter === 'synced' && entry.info.category !== 'synced') return false
+    if (effectiveFilter === 'attention' && entry.info.category !== 'attention') return false
+    if (effectiveFilter === 'local' && entry.info.category !== 'local') return false
+    if (effectiveFilter === 'synced' && entry.info.category !== 'synced') return false
     if (trimmedQuery && !entry.row.name.toLowerCase().includes(trimmedQuery)) return false
     return true
-  }), [classifiedRows, filter, trimmedQuery])
+  }), [classifiedRows, effectiveFilter, trimmedQuery])
 
   const pageCount = Math.max(1, Math.ceil(filteredRows.length / PAGE_SIZE))
   const currentPage = Math.min(page, pageCount)
@@ -264,18 +319,22 @@ export function SharedFilesControl({
     error ? css.triggerError : !state.enabled ? css.triggerPaused : attentionCount > 0 ? css.triggerWarning : '',
   ].filter(Boolean).join(' ')
 
+  const isUploading = uploadingNames.size > 0
   const headerStatusText = error
     ? t('sharedFilesErrorShort')
     : !state.enabled
       ? t('sharedFilesPaused')
-      : refreshing
-        ? t('sharedFilesAutoSyncing')
-        : t('sharedFilesAutoSync')
+      : isUploading
+        ? t('sharedFilesUploading')
+        : refreshing
+          ? t('sharedFilesAutoSyncing')
+          : t('sharedFilesAutoSync')
 
   const handleToggleSync = (): void => {
     if (state.enabled) {
       setState(old => ({ ...old, enabled: false }))
       setRefreshing(false)
+      setUploadingNames(EMPTY_UPLOADING)
       setRequest(current => ({ action: 'pause', seq: current.seq + 1 }))
     } else {
       setState(old => ({ ...old, enabled: true }))
@@ -287,6 +346,13 @@ export function SharedFilesControl({
   const handleRefresh = (): void => {
     setRefreshing(true)
     setRequest(current => ({ action: 'refresh', seq: current.seq + 1 }))
+  }
+
+  const handleUploadFiles = (fileNames: readonly string[]): void => {
+    const batch = [...new Set(fileNames)].slice(0, MAX_UPLOAD_BATCH)
+    if (batch.length === 0 || uploadingNames.size > 0 || refreshing) return
+    setUploadingNames(new Set(batch))
+    setRequest(current => ({ action: 'upload', files: batch, seq: current.seq + 1 }))
   }
 
   const handleRetry = (): void => {
@@ -316,7 +382,7 @@ export function SharedFilesControl({
     setPage(1)
   }
 
-  const hasActiveFilter = filter !== 'all' || trimmedQuery !== ''
+  const hasActiveFilter = effectiveFilter !== 'all' || trimmedQuery !== ''
 
   return (
     <>
@@ -333,7 +399,7 @@ export function SharedFilesControl({
         ) : attentionCount > 0 ? (
           <StateDot state={hasErrorRow ? 'error' : 'warning'} />
         ) : (
-          <StateDot state={refreshing ? 'ongoing' : 'done'} />
+          <StateDot state={isUploading || refreshing ? 'ongoing' : 'done'} />
         )}
         <span>{t('sharedFilesTitle')}</span>
         {error ? (
@@ -350,6 +416,11 @@ export function SharedFilesControl({
           <>
             <span className={css.triggerDivider} aria-hidden="true">·</span>
             <span className={css.triggerMeta}>{t('sharedFilesPendingCount', { count: attentionCount })}</span>
+          </>
+        ) : localCount > 0 ? (
+          <>
+            <span className={css.triggerDivider} aria-hidden="true">·</span>
+            <span className={css.triggerMeta}>{t('sharedFilesLocalCount', { count: localCount })}</span>
           </>
         ) : totalCount > 0 ? (
           <span className={css.triggerCount}>{totalCount}</span>
@@ -377,7 +448,7 @@ export function SharedFilesControl({
               ) : !state.enabled ? (
                 <IconPauseOutlineRegular size={11} aria-hidden="true" />
               ) : (
-                <StateDot state={refreshing ? 'ongoing' : 'done'} />
+                <StateDot state={isUploading || refreshing ? 'ongoing' : 'done'} />
               )}
               <span>{headerStatusText}</span>
             </span>
@@ -403,6 +474,29 @@ export function SharedFilesControl({
             <button type="button" className={css.bannerAction} onClick={handleRetry}>
               {t('sharedFilesRetry')}
             </button>
+          </div>
+        )}
+
+        {state.enabled && localCount > 0 && (
+          <div className={css.bannerLocal} role="status">
+            <div className={css.bannerContent}>
+              <span>{t('sharedFilesLocalBanner', { count: localCount })}</span>
+            </div>
+            {uploadableLocalNames.length > 0 && (
+              <button
+                type="button"
+                className={css.bannerLocalAction}
+                disabled={isUploading || refreshing}
+                onClick={() => { handleUploadFiles(uploadableLocalNames) }}
+              >
+                <CloudUploadIcon size={13} />
+                <span>
+                  {isUploading
+                    ? t('sharedFilesUploading')
+                    : t('sharedFilesUploadAll', { count: Math.min(uploadableLocalNames.length, MAX_UPLOAD_BATCH) })}
+                </span>
+              </button>
+            )}
           </div>
         )}
 
@@ -460,7 +554,7 @@ export function SharedFilesControl({
                 <button
                   type="button"
                   className={css.secondaryButton}
-                  disabled={refreshing}
+                  disabled={refreshing || isUploading}
                   onClick={handleRefresh}
                 >
                   <IconRefreshOutlineRegular
@@ -480,8 +574,8 @@ export function SharedFilesControl({
                 <button
                   type="button"
                   role="tab"
-                  aria-selected={filter === 'all'}
-                  className={filter === 'all' ? `${css.tab} ${css.tabActive}` : css.tab}
+                  aria-selected={effectiveFilter === 'all'}
+                  className={effectiveFilter === 'all' ? `${css.tab} ${css.tabActive}` : css.tab}
                   onClick={() => { handleFilterChange('all') }}
                 >
                   <span>{t('sharedFilesFilterAll', { count: totalCount })}</span>
@@ -489,18 +583,29 @@ export function SharedFilesControl({
                 <button
                   type="button"
                   role="tab"
-                  aria-selected={filter === 'attention'}
-                  className={filter === 'attention' ? `${css.tab} ${css.tabActive}` : css.tab}
+                  aria-selected={effectiveFilter === 'attention'}
+                  className={effectiveFilter === 'attention' ? `${css.tab} ${css.tabActive}` : css.tab}
                   onClick={() => { handleFilterChange('attention') }}
                 >
                   {attentionCount > 0 && <span className={css.tabDot} aria-hidden="true" />}
                   <span>{t('sharedFilesFilterAttention', { count: attentionCount })}</span>
                 </button>
+                {localCount > 0 && (
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={effectiveFilter === 'local'}
+                    className={effectiveFilter === 'local' ? `${css.tab} ${css.tabActive}` : css.tab}
+                    onClick={() => { handleFilterChange('local') }}
+                  >
+                    <span>{t('sharedFilesFilterLocal', { count: localCount })}</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   role="tab"
-                  aria-selected={filter === 'synced'}
-                  className={filter === 'synced' ? `${css.tab} ${css.tabActive}` : css.tab}
+                  aria-selected={effectiveFilter === 'synced'}
+                  className={effectiveFilter === 'synced' ? `${css.tab} ${css.tabActive}` : css.tab}
                   onClick={() => { handleFilterChange('synced') }}
                 >
                   <span>{t('sharedFilesFilterSynced', { count: syncedCount })}</span>
@@ -577,6 +682,18 @@ export function SharedFilesControl({
                       <span className={`${css.badge ?? ''} ${badgeToneClass(info.tone) ?? ''}`} title={row.status}>
                         {t(info.badgeKey)}
                       </span>
+                      {row.canUpload === true && state.enabled && (
+                        <button
+                          type="button"
+                          className={css.uploadButton}
+                          disabled={isUploading || refreshing}
+                          aria-label={t('sharedFilesUploadFile', { name: row.name })}
+                          onClick={() => { handleUploadFiles([row.name]) }}
+                        >
+                          <CloudUploadIcon size={13} />
+                          <span>{t(uploadingNames.has(row.name) ? 'sharedFilesUploading' : 'sharedFilesUpload')}</span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         className={css.viewButton}

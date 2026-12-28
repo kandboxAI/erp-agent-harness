@@ -10,18 +10,20 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-function mockSyncFetch(handler: (action: string) => SharedFilesSyncState | Response | Promise<Response>) {
+function mockSyncFetch(handler: (action: string, files?: readonly string[]) => SharedFilesSyncState | Response | Promise<Response>) {
+  const calls: Array<{ action: string; files?: readonly string[] }> = []
   const actions: string[] = []
   const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
     if (!url.endsWith('/collaboration-file-sync')) throw new Error(`Unexpected url: ${url}`)
-    const body = JSON.parse(typeof init?.body === 'string' ? init.body : '{}') as { action: string }
+    const body = JSON.parse(typeof init?.body === 'string' ? init.body : '{}') as { action: string; files?: string[] }
     actions.push(body.action)
-    const result = await handler(body.action)
+    calls.push({ action: body.action, ...(body.files === undefined ? {} : { files: body.files }) })
+    const result = await handler(body.action, body.files)
     if (result instanceof Response) return result
     return Response.json({ code: 0, data: result })
   })
   vi.stubGlobal('fetch', fetcher)
-  return { actions, fetcher }
+  return { actions, calls, fetcher }
 }
 
 it('shows auto-sync, pending count, paused, and error states on the trigger button', async () => {
@@ -209,4 +211,77 @@ it('omits sync guide descriptions and dispatches pause, resume, and refresh acti
 
   fireEvent.click(within(dialog).getAllByRole('button', { name: '恢复同步' })[0]!)
   await waitFor(() => { expect(actions).toContain('enable') })
+})
+
+it('shows local-only trigger count, banner, tab, single upload, and batch upload actions', async () => {
+  let rows: SharedFileRow[] = [
+    { name: '已同步.docx', status: '已同步', version: 1, documentId: 'd1', localExists: true, size: 1024 },
+    { name: '航启中职.docx', status: '仅本地，未上传', localExists: true, localOnly: true, canUpload: true, size: 2048 },
+    { name: '补充材料.docx', status: '仅本地，未上传', localExists: true, localOnly: true, canUpload: true, size: 4096 },
+    { name: '空文件.txt', status: '仅本地，空文件不可上传', localExists: true, localOnly: true, canUpload: false, size: 0 },
+  ]
+  const { calls } = mockSyncFetch((action, files) => {
+    if (action === 'upload' && files) {
+      rows = rows.map(row => (files.includes(row.name)
+        ? { name: row.name, status: '待审核', localExists: true, size: row.size }
+        : row))
+    }
+    return { enabled: true, cwd: '/workspace', rows }
+  })
+
+  render(<SharedFilesControl sessionId="s-local" t={makeTranslate(zh)} onOpenFile={vi.fn()} />)
+  const trigger = await screen.findByRole('button', { name: /3 未上传/ })
+  expect(trigger.textContent).not.toContain('待处理')
+  fireEvent.click(trigger)
+
+  const dialog = await screen.findByRole('dialog', { name: '共享文件' })
+  expect(within(dialog).getByText('发现 3 个本地新增文件，不会自动上传到共享知识库，确认后可一键上传。')).toBeTruthy()
+  expect(within(dialog).getByRole('tab', { name: '仅本地 (3)' })).toBeTruthy()
+  expect(within(dialog).getByRole('tab', { name: '待处理 (0)' })).toBeTruthy()
+  expect(within(dialog).getByRole('tab', { name: '已同步 (1)' })).toBeTruthy()
+  expect(within(dialog).queryByRole('button', { name: '上传 空文件.txt' })).toBeNull()
+  expect(within(dialog).getByText('仅本地，空文件不可上传')).toBeTruthy()
+
+  fireEvent.click(within(dialog).getByRole('tab', { name: '仅本地 (3)' }))
+  expect(within(dialog).getAllByRole('listitem')).toHaveLength(3)
+
+  fireEvent.click(within(dialog).getByRole('button', { name: '上传 航启中职.docx' }))
+  await waitFor(() => {
+    expect(calls.some(call => call.action === 'upload' && call.files?.join(',') === '航启中职.docx')).toBe(true)
+  })
+  await waitFor(() => { expect(within(dialog).getByRole('tab', { name: '仅本地 (2)' })).toBeTruthy() })
+  expect(within(dialog).getByRole('tab', { name: '待处理 (1)' })).toBeTruthy()
+
+  fireEvent.click(within(dialog).getByRole('button', { name: '上传全部 (1)' }))
+  await waitFor(() => {
+    expect(calls.some(call => call.action === 'upload' && call.files?.join(',') === '补充材料.docx')).toBe(true)
+  })
+  await waitFor(() => { expect(within(dialog).getByRole('tab', { name: '仅本地 (1)' })).toBeTruthy() })
+  expect(within(dialog).queryByRole('button', { name: /上传全部/ })).toBeNull()
+})
+
+it('classifies failed and conflicting local-only rows under attention while keeping retry upload', async () => {
+  mockSyncFetch(() => ({
+    enabled: true,
+    cwd: '/workspace',
+    rows: [
+      { name: '无权限.docx', status: '无上传权限，请检查知识库权限', localExists: true, localOnly: true, canUpload: true, size: 1024 },
+      { name: '同名冲突.docx', status: '同名或待处理版本，请手动处理', localExists: true, localOnly: true, canUpload: true, size: 2048 },
+      { name: '只读文件.docx', status: '仅本地（当前会话只读）', localExists: true, localOnly: true, canUpload: false, size: 512 },
+    ],
+  }))
+
+  render(<SharedFilesControl sessionId="s-local-err" t={makeTranslate(zh)} onOpenFile={vi.fn()} />)
+  const trigger = await screen.findByRole('button', { name: /2 待处理/ })
+  fireEvent.click(trigger)
+  const dialog = await screen.findByRole('dialog', { name: '共享文件' })
+
+  expect(within(dialog).getByRole('tab', { name: '待处理 (2)' })).toBeTruthy()
+  expect(within(dialog).getByRole('tab', { name: '仅本地 (1)' })).toBeTruthy()
+  expect(within(dialog).getByRole('button', { name: '上传 无权限.docx' })).toBeTruthy()
+  expect(within(dialog).getByRole('button', { name: '上传 同名冲突.docx' })).toBeTruthy()
+  expect(within(dialog).queryByRole('button', { name: '上传 只读文件.docx' })).toBeNull()
+  expect(within(dialog).getByText('无上传权限，请检查知识库权限')).toBeTruthy()
+  expect(within(dialog).getByText('同名或待处理版本，请手动处理')).toBeTruthy()
+  expect(within(dialog).getByText('仅本地（当前会话只读）')).toBeTruthy()
 })

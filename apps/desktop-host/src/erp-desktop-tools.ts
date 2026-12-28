@@ -1,6 +1,7 @@
 /** ERP tools use Electron main as the authenticated API and navigation boundary. */
 import { randomUUID } from 'node:crypto'
 import { registerMaterialLibrary } from './material-library.ts'
+import { stageKnowledgeFile } from './material-upload.ts'
 import { completionReviewRequest, parseCompletionReview } from '@deepseek-ai/dsh-client-ui-ai-control'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-agent'
@@ -231,6 +232,10 @@ export class ErpDesktopTools {
             const status = reply.status
             if (typeof status !== 'number' || !Number.isSafeInteger(status) || typeof reply.body !== 'string') throw new Error('ERP API 响应无效')
             return new Response([204, 205, 304].includes(status) ? null : reply.body, { status })
+          },
+          uploadKnowledgeFile: async (attachment, signal) => {
+            await this.requireErpCapability(DATA_CAPABILITY, signal)
+            return stageKnowledgeFile(this, attachment, signal)
           },
         })
       },

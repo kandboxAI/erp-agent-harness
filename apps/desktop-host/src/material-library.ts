@@ -11,15 +11,68 @@ import {
   type ErpDesktopTools,
 } from './erp-desktop-tools.ts'
 import { createMaterialPreview } from './material-preview.ts'
+import { MATERIAL_MAX_UPLOAD_BYTES, uploadMaterialFile, type MaterialUploadAction } from './material-upload.ts'
 import { collaborationWorkspacePath, registerCollaborationSync } from './collaboration-sync.ts'
 import { createDeliveryStateStore, type DeliveryStateRecord } from './collaboration-delivery-state.ts'
 
 const prefix = '/api/erp/material-library'
 const uuid = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/iu
 const sha256Re = /^[\da-f]{64}$/iu
-const maxBytes = 20 * 1024 * 1024
+const maxBytes = MATERIAL_MAX_UPLOAD_BYTES
 const baseNameCacheTtlMs = 60_000
 const fileTransferActions = new Set<string>(['save', 'replace-personal', 'contribute', 'revise'])
+const base64UrlHeaderRe = /^[A-Za-z0-9_-]+$/u
+
+function decodeUploadMetadata(header: string | null): Record<string, unknown> | undefined {
+  if (header === null || header.length === 0 || header.length > 16_384 || !base64UrlHeaderRe.test(header)) {
+    return undefined
+  }
+  try {
+    const parsed: unknown = JSON.parse(Buffer.from(header, 'base64url').toString('utf8'))
+    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? parsed as Record<string, unknown>
+      : undefined
+  } catch {
+    return undefined
+  }
+}
+
+async function readBoundedStream(
+  body: ReadableStream<Uint8Array> | null,
+  limit: number,
+  signal: AbortSignal,
+  hashMd5: boolean,
+): Promise<{ readonly tooLarge: true } | { readonly tooLarge: false; readonly bytes: Buffer; readonly md5?: string }> {
+  const hasher = hashMd5 ? createHash('md5') : undefined
+  if (body === null) {
+    return { tooLarge: false, bytes: Buffer.alloc(0), ...(hasher === undefined ? {} : { md5: hasher.digest('base64') }) }
+  }
+  const reader = body.getReader()
+  const chunks: Buffer[] = []
+  let total = 0
+  try {
+    for (;;) {
+      signal.throwIfAborted()
+      const next = await reader.read()
+      if (next.done) break
+      total += next.value.byteLength
+      if (total > limit) {
+        await reader.cancel().catch(() => undefined)
+        return { tooLarge: true }
+      }
+      const chunk = Buffer.from(next.value.buffer, next.value.byteOffset, next.value.byteLength)
+      hasher?.update(chunk)
+      chunks.push(chunk)
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  return {
+    tooLarge: false,
+    bytes: chunks.length === 1 && chunks[0] !== undefined ? chunks[0] : Buffer.concat(chunks, total),
+    ...(hasher === undefined ? {} : { md5: hasher.digest('base64') }),
+  }
+}
 
 type DeliveryCoordinate = { readonly sessionId: SessionId; readonly seq: SessionSeq; readonly index: number }
 
@@ -63,8 +116,9 @@ function normalizeHttpUrl(value: unknown, apiOrigin: string): string | null {
  * Register the human-only knowledge library routes proxied through the signed-in ERP account.
  * @param ctx - Desktop Host context.
  * @param tools - Desktop carrier that holds access to the current ERP account.
+ * @param fetcher - HTTP client used for direct signed storage transfers.
  */
-export function registerMaterialLibrary(ctx: Context, tools: ErpDesktopTools): void {
+export function registerMaterialLibrary(ctx: Context, tools: ErpDesktopTools, fetcher: typeof fetch = fetch): void {
   const deliveryState = createDeliveryStateStore(tools.apiOrigin)
   let authGeneration = 0
   const authorizedBaseNames = new Map<string, { readonly name: string; readonly expiresAt: number }>()
@@ -89,7 +143,7 @@ export function registerMaterialLibrary(ctx: Context, tools: ErpDesktopTools): v
     authGeneration += 1
     authorizedBaseNames.clear()
   }), 'erp-material-library: clear caches on account change')
-  const isQueued = registerCollaborationSync(ctx, tools, prefix, types)
+  const isQueued = registerCollaborationSync(ctx, tools, prefix, types, fetcher)
   ctx.inject(['connection'], (scope) => {
     scope.effect(() => scope.connection.fetch.register({
       path: prefix + '/collaboration-delivery-state', methods: ['POST'], requestBody: 'buffered',
@@ -241,7 +295,8 @@ export function registerMaterialLibrary(ctx: Context, tools: ErpDesktopTools): v
       'collaboration-sessions', 'collaboration-events', 'collaboration-create', 'collaboration-send', 'collaboration-participants', 'collaboration-run',
     ] as const) {
       scope.effect(() => scope.connection.fetch.register({
-        path: prefix + '/' + action, methods: ['POST'], requestBody: 'buffered',
+        path: prefix + '/' + action, methods: ['POST'],
+        requestBody: fileTransferActions.has(action) ? 'streaming' : 'buffered',
         async fetch(request) {
           try {
             if (action === 'local') {
@@ -331,8 +386,51 @@ export function registerMaterialLibrary(ctx: Context, tools: ErpDesktopTools): v
               }
               return response({ path: referencePath, absolutePath: resolvedPath, name: nameOf(resolvedPath), exists: true })
             }
-            const raw = await request.text()
-            if (raw.length > 28_000_000) return Response.json({ message: '单个文件不能超过 20 MB' }, { status: 413 })
+            const mediaType = request.headers.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase()
+            if (fileTransferActions.has(action) && mediaType === 'application/octet-stream') {
+              const meta = decodeUploadMetadata(request.headers.get('x-erp-material-meta'))
+              if (meta === undefined
+                || typeof meta.file_name !== 'string' || !meta.file_name.trim() || meta.file_name.length > 255
+                || typeof meta.content_type !== 'string' || meta.content_type.length > 128) {
+                return Response.json({ message: '桌面资料上传请求无效' }, { status: 422 })
+              }
+              const declaredLength = request.headers.get('content-length')
+              if (declaredLength !== null && Number(declaredLength) > maxBytes) {
+                return Response.json({ message: '单个文件不能超过 20 MB' }, { status: 413 })
+              }
+              const streamed = await readBoundedStream(request.body, maxBytes, request.signal, true)
+              if (streamed.tooLarge) return Response.json({ message: '单个文件不能超过 20 MB' }, { status: 413 })
+              if (streamed.bytes.byteLength === 0) return Response.json({ message: '请选择 20 MB 以内的非空文件' }, { status: 422 })
+              const bindPayload: Record<string, unknown> = {}
+              for (const [key, value] of Object.entries(meta)) {
+                if (key === 'file_name' || key === 'content_type' || key === 'content_base64' || key === 'delivery') continue
+                bindPayload[key] = value
+              }
+              const uploadReply = await uploadMaterialFile(tools, {
+                action: action as MaterialUploadAction,
+                fileName: meta.file_name,
+                contentType: meta.content_type,
+                bytes: streamed.bytes,
+                ...(streamed.md5 === undefined ? {} : { contentMd5: streamed.md5 }),
+                payload: bindPayload,
+              }, request.signal, fetcher)
+              if (uploadReply.error || uploadReply.status === undefined || uploadReply.body === undefined) {
+                return Response.json({ message: uploadReply.error ?? '未收到 ERP 确认' }, { status: 502 })
+              }
+              return new Response(uploadReply.body, {
+                status: uploadReply.status,
+                headers: { 'content-type': 'application/json', 'cache-control': 'no-store' },
+              })
+            }
+            let raw: string
+            if (fileTransferActions.has(action)) {
+              const streamed = await readBoundedStream(request.body, 28_000_000, request.signal, false)
+              if (streamed.tooLarge) return Response.json({ message: '单个文件不能超过 20 MB' }, { status: 413 })
+              raw = streamed.bytes.toString('utf8')
+            } else {
+              raw = await request.text()
+              if (raw.length > 28_000_000) return Response.json({ message: '单个文件不能超过 20 MB' }, { status: 413 })
+            }
             let body = raw
             let matchDeliveries: { readonly baseId: string; readonly coords: readonly (DeliveryCoordinate | undefined)[] } | undefined
             let uploadedDelivery: {
@@ -340,6 +438,11 @@ export function registerMaterialLibrary(ctx: Context, tools: ErpDesktopTools): v
               readonly key: string
               readonly sha256: string
               readonly fallbackDocId?: string
+            } | undefined
+            let deliveryUpload: {
+              readonly name: string
+              readonly data: Uint8Array
+              readonly bindPayload: Record<string, unknown>
             } | undefined
             if (action === 'match-documents') {
               const input = JSON.parse(raw) as { base_id?: unknown; file_names?: unknown; deliveries?: unknown }
@@ -378,22 +481,18 @@ export function registerMaterialLibrary(ctx: Context, tools: ErpDesktopTools): v
                       : {}),
                   }
                 }
-                body = JSON.stringify({
-                  ...(action === 'replace-personal' ? {
-                    target_file_id: input.target_file_id,
-                  } : action === 'revise' ? {
-                    base_id: input.base_id,
-                    document_id: input.document_id,
-                    base_source_hash_snapshot: input.base_source_hash_snapshot ?? '',
-                    ...(typeof input.change_reason === 'string' ? { change_reason: input.change_reason } : {}),
-                  } : {
-                    base_id: input.base_id,
-                    folder_id: input.folder_id,
-                  }),
-                  file_name: name,
-                  content_type: types[extname(name).toLowerCase()] ?? 'application/octet-stream',
-                  content_base64: Buffer.from(data).toString('base64'),
-                })
+                const bindPayload: Record<string, unknown> = action === 'replace-personal' ? {
+                  target_file_id: input.target_file_id,
+                } : action === 'revise' ? {
+                  base_id: input.base_id,
+                  document_id: input.document_id,
+                  base_source_hash_snapshot: input.base_source_hash_snapshot ?? '',
+                  ...(typeof input.change_reason === 'string' ? { change_reason: input.change_reason } : {}),
+                } : {
+                  base_id: input.base_id,
+                  folder_id: input.folder_id,
+                }
+                deliveryUpload = { name, data, bindPayload }
               }
             }
             const localMetaPromise = matchDeliveries === undefined
@@ -410,11 +509,19 @@ export function registerMaterialLibrary(ctx: Context, tools: ErpDesktopTools): v
                 return { local_content_sha256: sha256, recorded_upload: recorded }
               }))
             const basesGeneration = action === 'bases' ? authGeneration : -1
-            const reply = await tools.request(
-              { kind: 'material-library', path: '/api/knowledge/material-library/' + action, body },
-              request.signal,
-              fileTransferActions.has(action) ? ERP_FILE_TRANSFER_TIMEOUT_MS : undefined,
-            )
+            const reply = deliveryUpload !== undefined
+              ? await uploadMaterialFile(tools, {
+                action: action as MaterialUploadAction,
+                fileName: deliveryUpload.name,
+                contentType: types[extname(deliveryUpload.name).toLowerCase()] ?? 'application/octet-stream',
+                bytes: deliveryUpload.data,
+                payload: deliveryUpload.bindPayload,
+              }, request.signal, fetcher)
+              : await tools.request(
+                { kind: 'material-library', path: '/api/knowledge/material-library/' + action, body },
+                request.signal,
+                fileTransferActions.has(action) ? ERP_FILE_TRANSFER_TIMEOUT_MS : undefined,
+              )
             if (reply.error || reply.status === undefined || reply.body === undefined) {
               return Response.json({ message: reply.error ?? '未收到 ERP 确认' }, { status: 502 })
             }

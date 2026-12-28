@@ -13,6 +13,25 @@ import { defineTool, type ToolRunContext } from '@deepseek-ai/dsh-tools'
 type Execution = Pick<ToolRunContext, 'agent' | 'callId' | 'signal'>
 type BindingId = Branded<'ErpKnowledgeFileBindingId'>
 type Api = (request: { method: 'POST' | 'PUT'; path: string; body: Record<string, string | number> }, exec: Execution, confirmed?: boolean) => Promise<unknown>
+
+/** Local binary attachment selected by a human for shared knowledge submission. */
+export interface KnowledgeAttachmentUpload {
+  readonly fileName: string
+  readonly contentType: string
+  readonly bytes: Uint8Array
+}
+
+/** Staged pending attachment uploaded directly to storage before write-approved ERP binding. */
+export interface UploadedKnowledgeAttachment {
+  readonly fileId: string
+  readonly discard: () => Promise<void>
+}
+
+/** Direct-upload adapter that stages attachment bytes to storage and returns a pending file reference. */
+export type UploadAttachment = (
+  attachment: KnowledgeAttachmentUpload,
+  exec: Execution,
+) => Promise<UploadedKnowledgeAttachment>
 const recordSchema = z.object({
   path: z.string(), sessionId: z.string(), documentId: z.string().nullable(), baseId: z.string(),
   title: z.string(), editToken: z.string().nullable(), lastSavedHash: z.string(), lastPromptedHash: z.string(),
@@ -52,9 +71,16 @@ function status(value: unknown): { editToken: string | null; versionId: string; 
  * Skipping any delivery decision ends the upload offer without writing to ERP.
  * @param ctx - Integration plugin scope; filesystem, questions and domain storage activate the file feature together.
  * @param api - Session-bound ERP executor; `confirmed` is supplied only after the human reviewed the frozen file payload.
+ * @param offerAfterDelivery - Whether to prompt automatically after `present` emits deliverables.
+ * @param uploadAttachment - Optional direct-upload stager so binary attachments bypass Base64 JSON write-approval bodies.
  * @returns no value; tool registrations and domain lifetime belong to the injected scope.
  */
-export function registerKnowledgeFiles(ctx: Context, api: Api, offerAfterDelivery = true): void {
+export function registerKnowledgeFiles(
+  ctx: Context,
+  api: Api,
+  offerAfterDelivery = true,
+  uploadAttachment?: UploadAttachment,
+): void {
   ctx.inject(['fs', 'userQuestions', 'storageDomain'], async (scope) => {
     const domain = await scope.storageDomain.open(bindingSpec)
     scope.effect(() => () => domain.close(), 'erp-knowledge-files: storage')
@@ -102,14 +128,47 @@ export function registerKnowledgeFiles(ctx: Context, api: Api, offerAfterDeliver
         const attachment = local.attachment
         const bytes = attachment ? await scope.fs.readBytes(local.target, exec.signal, attachmentMaxBytes) : undefined
         if (bytes && fingerprint(bytes) !== local.hash) throw new Error('附件在确认后发生变化，请重新核对并送审。')
-        await files.put(local.key, { ...binding, state: 'uncertain' })
         if (binding.documentId) {
+          await files.put(local.key, { ...binding, state: 'uncertain' })
           if (!current?.editToken) throw new Error('当前文档缺少有效编辑基线，请到 ERP 核对。')
           const updated = await api({ method: 'PUT', path: `/api/knowledge/documents/${encodeURIComponent(binding.documentId)}/edit`, body: {
             source_hash_snapshot: current.editToken, content: local.content, change_reason: 'DSH 关联文件修订',
           } }, exec, true)
           if (!object(updated) || updated.ok !== true) throw new Error('草稿写入未确认，请到 ERP 核对。')
+        } else if (attachment && bytes && uploadAttachment !== undefined) {
+          const staged = await uploadAttachment({ fileName: attachment.fileName, contentType: attachment.contentType, bytes }, exec)
+          await files.put(local.key, { ...binding, state: 'uncertain' })
+          const uploadPath = `/api/knowledge/bases/${encodeURIComponent(binding.baseId)}/documents/upload`
+          let uploadResponse: unknown
+          try {
+            uploadResponse = await api({
+              method: 'POST',
+              path: uploadPath,
+              body: { uploaded_file_id: staged.fileId, expected_sha256: local.hash },
+            }, exec, true)
+          } catch (error) {
+            await staged.discard().catch(() => undefined)
+            throw error
+          }
+          if (!object(uploadResponse) || uploadResponse.ok !== true) {
+            await staged.discard().catch(() => undefined)
+            if (object(uploadResponse) && uploadResponse.status === 422) {
+              uploadResponse = await api({
+                method: 'POST',
+                path: uploadPath,
+                body: {
+                  file_name: attachment.fileName,
+                  content_type: attachment.contentType,
+                  content_base64: Buffer.from(bytes).toString('base64'),
+                },
+              }, exec, true)
+            }
+          }
+          const created = data(uploadResponse)
+          if (typeof created.document_id !== 'string') throw new Error('草稿创建结果待核对，请到 ERP 检查，不要重复创建。')
+          binding = { ...binding, documentId: created.document_id }
         } else {
+          await files.put(local.key, { ...binding, state: 'uncertain' })
           const created = data(await api({ method: 'POST',
             path: `/api/knowledge/bases/${encodeURIComponent(binding.baseId)}/documents/${attachment ? 'upload' : 'manual'}`,
             body: attachment && bytes

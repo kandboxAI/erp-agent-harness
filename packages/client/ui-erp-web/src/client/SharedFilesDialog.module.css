@@ -213,6 +213,52 @@
   }
 }
 
+.bannerLocal {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 12px 20px 0;
+  padding: 8px 12px;
+  border-radius: var(--dsw-radius-md);
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 9%, transparent);
+  color: var(--dsw-alias-label-primary);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.bannerLocalAction {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 10px;
+  border: 0.5px solid transparent;
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-state-business-primary);
+  color: var(--dsw-static-neutral-00, #fff);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: filter 120ms ease, opacity 120ms ease;
+}
+
+@media (hover: hover) {
+  .bannerLocalAction:hover:not(:disabled) {
+    filter: brightness(0.94);
+  }
+}
+
+.bannerLocalAction:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
 .toolbar {
   flex: none;
   display: flex;
@@ -554,6 +600,36 @@
   background: var(--dsw-alias-fill-l2);
 }
 
+.uploadButton {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 28px;
+  padding: 0 10px;
+  border: 0.5px solid transparent;
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-state-business-primary);
+  color: var(--dsw-static-neutral-00, #fff);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: filter 120ms ease, opacity 120ms ease;
+}
+
+@media (hover: hover) {
+  .uploadButton:hover:not(:disabled) {
+    filter: brightness(0.94);
+  }
+}
+
+.uploadButton:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
 .viewButton {
   display: inline-flex;
   align-items: center;
@@ -699,9 +775,11 @@
 .trigger:focus-visible,
 .closeButton:focus-visible,
 .bannerAction:focus-visible,
+.bannerLocalAction:focus-visible,
 .secondaryButton:focus-visible,
 .primaryButton:focus-visible,
 .tab:focus-visible,
+.uploadButton:focus-visible,
 .viewButton:focus-visible,
 .revealButton:focus-visible,
 .pageButton:focus-visible {

@@ -13,7 +13,7 @@ import * as DomainStorage from '@deepseek-ai/dsh-storage-domain'
 import UserQuestions, { type AskUserQuestionItem } from '@deepseek-ai/dsh-user-questions'
 import * as FileTools from '@deepseek-ai/dsh-tool-fs'
 import * as Present from '@deepseek-ai/dsh-tool-present'
-import { registerKnowledgeFiles } from '../src/knowledge-files.ts'
+import { registerKnowledgeFiles, type UploadAttachment } from '../src/knowledge-files.ts'
 
 const roots: string[] = []
 const contexts: Context[] = []
@@ -26,10 +26,18 @@ const inspectionBaseId = '01900000-0000-7000-8000-000000000004'
 const documentId = '01900000-0000-7000-8000-000000000002'
 const versionId = '01900000-0000-7000-8000-000000000003'
 
-async function assembled(root: string, choose: (question: AskUserQuestionItem) => string | string[], uncertain: boolean | string = false) {
+async function assembled(
+  root: string,
+  choose: (question: AskUserQuestionItem) => string | string[],
+  uncertain: boolean | string = false,
+  options?: {
+    readonly uploadAttachment?: UploadAttachment
+    readonly rejectUploadedFileId?: boolean
+  },
+) {
   const file = join(root, 'policy.md')
   const questions: AskUserQuestionItem[] = []
-  const calls: { path: string; confirmed: boolean; content?: string; attachment?: string }[] = []
+  const calls: { path: string; confirmed: boolean; content?: string; attachment?: string; body?: Record<string, string | number> }[] = []
   let reviewed = false
   let activeBaseId = baseId
   const yaml = join(root, 'cordis.yml')
@@ -52,12 +60,16 @@ async function assembled(root: string, choose: (question: AskUserQuestionItem) =
         calls.push({ path: request.path, confirmed,
           ...typeof request.body.content !== 'string' ? {} : { content: request.body.content },
           ...typeof request.body.content_base64 !== 'string' ? {} : { attachment: request.body.content_base64 },
+          ...options?.uploadAttachment === undefined ? {} : { body: request.body },
         })
         if (request.path === '/api/knowledge/base-options') return { ok: true, data: { bases: [
           { knowledge_base_id: baseId, knowledge_base_name: '项目管理知识库' },
           { knowledge_base_id: inspectionBaseId, knowledge_base_name: '迎检知识库' },
         ], has_more: false, next_offset: null } }
         if (request.path.endsWith('/documents/manual') || request.path.endsWith('/documents/upload')) {
+          if (options?.rejectUploadedFileId === true && 'uploaded_file_id' in request.body) {
+            return { ok: false, status: 422, data: null }
+          }
           if (uncertain === true || uncertain === request.body.content) throw new Error('network result unknown')
           activeBaseId = request.path.split('/')[4]!
           reviewed = false
@@ -69,7 +81,7 @@ async function assembled(root: string, choose: (question: AskUserQuestionItem) =
         } }
         if (request.path.endsWith('/submit')) reviewed = true
         return { ok: true, data: null }
-      })
+      }, true, options?.uploadAttachment)
     } }
   })
   contexts.push(ctx)
@@ -343,4 +355,65 @@ it('preserves delivered files and never recreates an uncertain upload after rest
   expect(repeated.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('\n')).toContain('上次知识写入结果待核对')
   expect(resumed.calls).toEqual([])
   expect(resumed.questions).toEqual([])
+})
+
+it('uses direct upload attachment binding with sha256, discards on failure, and falls back on legacy 422', async () => {
+  const { createHash } = await import('node:crypto')
+  const root = await mkdtemp(join(tmpdir(), 'dsh-knowledge-direct-')); roots.push(root)
+  const pdfPath = join(root, 'direct.pdf')
+  const pdfBytes = Buffer.from('%PDF-1.7 direct-content\n')
+  await writeFile(pdfPath, pdfBytes)
+  const expectedSha = createHash('sha256').update(pdfBytes).digest('hex')
+  const stagedNames: string[] = []
+  let discarded = 0
+  const uploadAttachment: UploadAttachment = async (attachment) => {
+    stagedNames.push(attachment.fileName)
+    expect(Buffer.from(attachment.bytes)).toEqual(pdfBytes)
+    return {
+      fileId: '01900000-0000-7000-8000-000000000099',
+      discard: async () => { discarded += 1 },
+    }
+  }
+
+  const direct = await assembled(root, () => '提交审核', false, { uploadAttachment })
+  await direct.run('erp_knowledge_bind_file', { path: pdfPath, knowledge_base_id: baseId, document_name: '直传材料' })
+  const submitted = await direct.run('erp_knowledge_submit_files', { paths: [pdfPath], knowledge_base_id: baseId })
+  expect(submitted.isError, JSON.stringify(submitted)).toBe(false)
+  expect(stagedNames).toEqual(['direct.pdf'])
+  expect(discarded).toBe(0)
+  const uploadCall = direct.calls.find(call => call.path.endsWith('/documents/upload'))!
+  expect(uploadCall.body).toEqual({
+    uploaded_file_id: '01900000-0000-7000-8000-000000000099',
+    expected_sha256: expectedSha,
+  })
+  expect(uploadCall.attachment).toBeUndefined()
+
+  const fallbackRoot = await mkdtemp(join(tmpdir(), 'dsh-knowledge-direct-fallback-')); roots.push(fallbackRoot)
+  const fallbackPdf = join(fallbackRoot, 'legacy.pdf')
+  await writeFile(fallbackPdf, pdfBytes)
+  const legacy = await assembled(fallbackRoot, () => '提交审核', false, {
+    uploadAttachment,
+    rejectUploadedFileId: true,
+  })
+  await legacy.run('erp_knowledge_bind_file', { path: fallbackPdf, knowledge_base_id: baseId, document_name: '旧版兼容' })
+  const fallbackRes = await legacy.run('erp_knowledge_submit_files', { paths: [fallbackPdf], knowledge_base_id: baseId })
+  expect(fallbackRes.isError, JSON.stringify(fallbackRes)).toBe(false)
+  expect(discarded).toBe(1)
+  const uploadCalls = legacy.calls.filter(call => call.path.endsWith('/documents/upload'))
+  expect(uploadCalls).toHaveLength(2)
+  expect(uploadCalls[0]?.body).toEqual({
+    uploaded_file_id: '01900000-0000-7000-8000-000000000099',
+    expected_sha256: expectedSha,
+  })
+  expect(uploadCalls[1]?.attachment).toBe(pdfBytes.toString('base64'))
+
+  const failRoot = await mkdtemp(join(tmpdir(), 'dsh-knowledge-direct-fail-')); roots.push(failRoot)
+  const failPdf = join(failRoot, 'fail.pdf')
+  await writeFile(failPdf, pdfBytes)
+  const failed = await assembled(failRoot, () => '提交审核', true, { uploadAttachment })
+  await failed.run('erp_knowledge_bind_file', { path: failPdf, knowledge_base_id: baseId, document_name: '失败清理' })
+  const failedRes = await failed.run('erp_knowledge_submit_files', { paths: [failPdf], knowledge_base_id: baseId })
+  expect(failedRes.isError, JSON.stringify(failedRes)).toBe(false)
+  expect(JSON.parse((failedRes.content[0] as { text: string }).text)).toMatchObject({ results: [{ state: 'save_unconfirmed' }] })
+  expect(discarded).toBe(2)
 })

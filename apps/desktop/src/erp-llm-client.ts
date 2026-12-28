@@ -335,6 +335,20 @@ export class ErpLlmCredentialManager {
         raw = JSON.stringify(reply)
       }
     }
+    if (response.ok && path.endsWith('/collaboration-files') && raw.includes('"download_url"')) {
+      const reply = JSON.parse(raw)
+      if (typeof reply.data?.download_url === 'string') {
+        const url = new URL(reply.data.download_url, this.apiOrigin)
+        const allowed = url.origin === this.apiOrigin
+          ? /^\/api\/files\/local\/[\w.-]+$/u.test(url.pathname) && !url.search
+          : url.protocol === 'https:'
+        if (url.username || url.password || url.hash || !allowed) {
+          throw new Error('资料下载地址无效')
+        }
+        reply.data.download_url = url.href
+        raw = JSON.stringify(reply)
+      }
+    }
     if (response.ok && (path.endsWith('/download') || path.endsWith('/shared-image-link'))) {
       const reply = JSON.parse(raw)
       if (typeof reply.data?.url === 'string') {
@@ -353,6 +367,213 @@ export class ErpLlmCredentialManager {
       headers: { authorization: `Bearer ${accessToken}`, accept: 'application/json' },
       redirect: 'error',
     }).catch(() => undefined)
+  }
+
+  private async requestUploadTicket(
+    spec: MaterialDirectUploadSpec,
+    input: { readonly fileName: string; readonly rawContentType: string; readonly fileSize: number; readonly contentMd5: string },
+    accessToken: string,
+    generation: number,
+  ): Promise<
+    | { readonly ok: true; readonly id: string; readonly targetHref: string; readonly headers: Record<string, string> }
+    | { readonly ok: false; readonly response: { status: number; body: string } }
+  > {
+    const md5Bytes = Buffer.from(input.contentMd5, 'base64')
+    if (!input.fileName.trim() || input.fileName.length > 255
+      || input.rawContentType.length > 128
+      || !Number.isSafeInteger(input.fileSize) || input.fileSize <= 0 || input.fileSize > MATERIAL_MAX_UPLOAD_BYTES
+      || md5Bytes.length !== 16 || md5Bytes.toString('base64') !== input.contentMd5) {
+      throw new Error('桌面资料上传请求无效')
+    }
+    const contentType = resolveMaterialContentType(input.fileName, input.rawContentType, spec.personal)
+    const ticketResponse = await this.fetcher(`${this.apiOrigin}/api/files/upload-tickets`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${accessToken}`, 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify({
+        scene: spec.scene,
+        file_name: input.fileName,
+        content_type: contentType,
+        file_size: input.fileSize,
+        content_md5: input.contentMd5,
+      }),
+      redirect: 'error',
+    })
+    const ticketRaw = await ticketResponse.text()
+    if (generation !== this.generation) throw new Error('ERP 登录用户已切换，请重试')
+    if (ticketResponse.status === 401) {
+      this.expireSession()
+      throw new Error('ERP 登录已失效，请重新登录')
+    }
+    if (ticketResponse.status !== 200) return { ok: false, response: { status: ticketResponse.status, body: ticketRaw } }
+    let ticket: unknown
+    try { ticket = JSON.parse(ticketRaw) }
+    catch { throw new Error('ERP 文件上传凭证无效') }
+    if (ticket === null || typeof ticket !== 'object' || !('code' in ticket) || ticket.code !== 0
+      || !('data' in ticket) || ticket.data === null || typeof ticket.data !== 'object'
+      || !('id' in ticket.data) || typeof ticket.data.id !== 'string' || !ticket.data.id
+      || !('upload' in ticket.data) || ticket.data.upload === null || typeof ticket.data.upload !== 'object') {
+      throw new Error('ERP 文件上传凭证无效')
+    }
+    const { id, upload } = ticket.data
+    if (!('url' in upload) || typeof upload.url !== 'string' || !('method' in upload) || upload.method !== 'PUT'
+      || !('headers' in upload) || upload.headers === null || typeof upload.headers !== 'object'
+      || Array.isArray(upload.headers)
+      || Object.values(upload.headers).some(value => typeof value !== 'string')) {
+      throw new Error('ERP 文件上传凭证无效')
+    }
+    const target = new URL(upload.url, this.apiOrigin)
+    // 远端对象存储只接收签名头，不接收 ERP 登录凭据。
+    if (target.username || target.password || target.hash || (target.origin !== this.apiOrigin && target.protocol !== 'https:')) {
+      await this.discardUploadedFile(id, accessToken)
+      throw new Error('ERP 文件上传地址无效')
+    }
+    return { ok: true, id, targetHref: target.href, headers: upload.headers as Record<string, string> }
+  }
+
+  private async completeUploadedFile(
+    fileId: string,
+    accessToken: string,
+    generation: number,
+  ): Promise<{ status: number; body: string }> {
+    let completeResponse: Response
+    try {
+      completeResponse = await this.fetcher(`${this.apiOrigin}/api/files/${encodeURIComponent(fileId)}/complete`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${accessToken}`, accept: 'application/json' },
+        redirect: 'error',
+      })
+    } catch (error) {
+      await this.discardUploadedFile(fileId, accessToken)
+      throw error
+    }
+    const completeRaw = await completeResponse.text()
+    if (generation !== this.generation) {
+      void this.discardUploadedFile(fileId, accessToken)
+      throw new Error('ERP 登录用户已切换，请重试')
+    }
+    if (completeResponse.status === 401) {
+      this.expireSession()
+      throw new Error('ERP 登录已失效，请重新登录')
+    }
+    if (completeResponse.status !== 200) {
+      await this.discardUploadedFile(fileId, accessToken)
+    }
+    return { status: completeResponse.status, body: completeRaw }
+  }
+
+  private async completeAndBindUpload(
+    path: string,
+    spec: MaterialDirectUploadSpec,
+    fileId: string,
+    rawPayload: Record<string, unknown>,
+    accessToken: string,
+    generation: number,
+  ): Promise<{ status: number; body: string }> {
+    const completed = await this.completeUploadedFile(fileId, accessToken, generation)
+    if (completed.status !== 200) return completed
+    const bindPayload: Record<string, unknown> = {}
+    for (const [key, value] of Object.entries(rawPayload)) {
+      if (key === 'file_name' || key === 'content_type' || key === 'content_base64' || key === 'delivery') continue
+      bindPayload[key] = value
+    }
+    bindPayload[spec.bindKey] = fileId
+    let bindResponse: Response
+    try {
+      bindResponse = await this.fetcher(`${this.apiOrigin}${path}`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${accessToken}`, 'content-type': 'application/json', accept: 'application/json' },
+        body: JSON.stringify(bindPayload),
+        redirect: 'error',
+      })
+    } catch (error) {
+      await this.discardUploadedFile(fileId, accessToken)
+      throw error
+    }
+    const bindRaw = await bindResponse.text()
+    if (generation !== this.generation) throw new Error('ERP 登录用户已切换，请重试')
+    if (bindResponse.status === 401) {
+      this.expireSession()
+      throw new Error('ERP 登录已失效，请重新登录')
+    }
+    if (bindRaw.length > 250_000) throw new Error('桌面资料响应过长')
+    if (!bindResponse.ok) {
+      await this.discardUploadedFile(fileId, accessToken)
+    }
+    return { status: bindResponse.status, body: bindRaw }
+  }
+
+  /**
+   * Handle small control-only IPC steps (`ticket`, `complete`, `finalize`, `discard`) so file bytes
+   * stay out of Electron IPC while keeping the ERP JWT strictly in main.
+   * @param step - Upload control step name.
+   * @param body - Small JSON payload for the step.
+   * @returns ERP status and JSON response text.
+   */
+  async requestMaterialUpload(step: string, body: string | null): Promise<{ status: number; body: string }> {
+    const accessToken = this.erpAccessToken
+    const generation = this.generation
+    if (!accessToken) throw new Error('请先登录 ERP')
+    if ((step !== 'ticket' && step !== 'complete' && step !== 'finalize' && step !== 'discard')
+      || body === null || body.length > 64_000) {
+      throw new Error('桌面资料上传请求无效')
+    }
+    let parsed: unknown
+    try { parsed = JSON.parse(body) }
+    catch { throw new Error('桌面资料上传请求无效') }
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('桌面资料上传请求无效')
+    }
+    const input = parsed as Record<string, unknown>
+    if (step === 'discard' || step === 'complete') {
+      const fileId = input.file_id
+      if (typeof fileId !== 'string' || !fileId || fileId.length > 128 || /[/?#\\]/u.test(fileId)) {
+        throw new Error('桌面资料上传请求无效')
+      }
+      if (step === 'complete') {
+        return this.completeUploadedFile(fileId, accessToken, generation)
+      }
+      await this.discardUploadedFile(fileId, accessToken)
+      return { status: 200, body: '{"code":0,"data":{"deleted":true}}' }
+    }
+    const action = input.action
+    const path = typeof action === 'string' ? `/api/knowledge/material-library/${action}` : ''
+    const spec = MATERIAL_DIRECT_UPLOAD[path]
+    if (spec === undefined) throw new Error('桌面资料上传请求无效')
+    if (step === 'ticket') {
+      const fileName = input.file_name
+      const rawContentType = input.content_type
+      const fileSize = input.file_size
+      const contentMd5 = input.content_md5
+      if (typeof fileName !== 'string' || typeof rawContentType !== 'string'
+        || typeof fileSize !== 'number' || typeof contentMd5 !== 'string') {
+        throw new Error('桌面资料上传请求无效')
+      }
+      const ticket = await this.requestUploadTicket(
+        spec,
+        { fileName, rawContentType, fileSize, contentMd5 },
+        accessToken,
+        generation,
+      )
+      if (!ticket.ok) return ticket.response
+      return {
+        status: 200,
+        body: JSON.stringify({
+          code: 0,
+          data: {
+            id: ticket.id,
+            upload: { method: 'PUT', url: ticket.targetHref, headers: ticket.headers },
+            bind_key: spec.bindKey,
+          },
+        }),
+      }
+    }
+    const fileId = input.file_id
+    const payload = input.payload
+    if (typeof fileId !== 'string' || !fileId || fileId.length > 128 || /[/?#\\]/u.test(fileId)
+      || payload === null || typeof payload !== 'object' || Array.isArray(payload)) {
+      throw new Error('桌面资料上传请求无效')
+    }
+    return this.completeAndBindUpload(path, spec, fileId, payload as Record<string, unknown>, accessToken, generation)
   }
 
   private async uploadMaterialLibraryDirect(
@@ -381,54 +602,20 @@ export class ErpLlmCredentialManager {
     if (!bytes.length || bytes.length > MATERIAL_MAX_UPLOAD_BYTES || bytes.toString('base64') !== compactBase64) {
       return undefined
     }
-    const contentType = resolveMaterialContentType(fileName, rawContentType, spec.personal)
     const contentMd5 = createHash('md5').update(bytes).digest('base64')
-    const ticketResponse = await this.fetcher(`${this.apiOrigin}/api/files/upload-tickets`, {
-      method: 'POST',
-      headers: { authorization: `Bearer ${accessToken}`, 'content-type': 'application/json', accept: 'application/json' },
-      body: JSON.stringify({
-        scene: spec.scene,
-        file_name: fileName,
-        content_type: contentType,
-        file_size: bytes.length,
-        content_md5: contentMd5,
-      }),
-      redirect: 'error',
-    })
-    const ticketRaw = await ticketResponse.text()
-    if (generation !== this.generation) throw new Error('ERP 登录用户已切换，请重试')
-    if (ticketResponse.status === 401) {
-      this.expireSession()
-      throw new Error('ERP 登录已失效，请重新登录')
-    }
-    if (ticketResponse.status !== 200) return { status: ticketResponse.status, body: ticketRaw }
-    let ticket: unknown
-    try { ticket = JSON.parse(ticketRaw) }
-    catch { throw new Error('ERP 文件上传凭证无效') }
-    if (ticket === null || typeof ticket !== 'object' || !('code' in ticket) || ticket.code !== 0
-      || !('data' in ticket) || ticket.data === null || typeof ticket.data !== 'object'
-      || !('id' in ticket.data) || typeof ticket.data.id !== 'string' || !ticket.data.id
-      || !('upload' in ticket.data) || ticket.data.upload === null || typeof ticket.data.upload !== 'object') {
-      throw new Error('ERP 文件上传凭证无效')
-    }
-    const { id, upload } = ticket.data
-    if (!('url' in upload) || typeof upload.url !== 'string' || !('method' in upload) || upload.method !== 'PUT'
-      || !('headers' in upload) || upload.headers === null || typeof upload.headers !== 'object'
-      || Array.isArray(upload.headers)
-      || Object.values(upload.headers).some(value => typeof value !== 'string')) {
-      throw new Error('ERP 文件上传凭证无效')
-    }
-    const target = new URL(upload.url, this.apiOrigin)
-    // 远端对象存储只接收签名头，不接收 ERP 登录凭据。
-    if (target.username || target.password || target.hash || (target.origin !== this.apiOrigin && target.protocol !== 'https:')) {
-      await this.discardUploadedFile(id, accessToken)
-      throw new Error('ERP 文件上传地址无效')
-    }
+    const ticket = await this.requestUploadTicket(
+      spec,
+      { fileName, rawContentType, fileSize: bytes.length, contentMd5 },
+      accessToken,
+      generation,
+    )
+    if (!ticket.ok) return ticket.response
+    const { id, targetHref, headers } = ticket
     let putResponse: Response
     try {
-      putResponse = await this.fetcher(target.href, {
+      putResponse = await this.fetcher(targetHref, {
         method: 'PUT',
-        headers: upload.headers as Record<string, string>,
+        headers,
         body: bytes,
         redirect: 'error',
       })
@@ -444,62 +631,11 @@ export class ErpLlmCredentialManager {
       await this.discardUploadedFile(id, accessToken)
       throw new Error('文件上传失败，请重试')
     }
-    let completeResponse: Response
-    try {
-      completeResponse = await this.fetcher(`${this.apiOrigin}/api/files/${encodeURIComponent(id)}/complete`, {
-        method: 'POST',
-        headers: { authorization: `Bearer ${accessToken}`, accept: 'application/json' },
-        redirect: 'error',
-      })
-    } catch (error) {
-      await this.discardUploadedFile(id, accessToken)
-      throw error
+    const result = await this.completeAndBindUpload(path, spec, id, input, accessToken, generation)
+    if (spec.bindKey === 'uploaded_file_id' && result.status === 422 && result.body.includes('uploaded_file_id')) {
+      return undefined
     }
-    const completeRaw = await completeResponse.text()
-    if (generation !== this.generation) {
-      void this.discardUploadedFile(id, accessToken)
-      throw new Error('ERP 登录用户已切换，请重试')
-    }
-    if (completeResponse.status === 401) {
-      this.expireSession()
-      throw new Error('ERP 登录已失效，请重新登录')
-    }
-    if (completeResponse.status !== 200) {
-      await this.discardUploadedFile(id, accessToken)
-      return { status: completeResponse.status, body: completeRaw }
-    }
-    const bindPayload: Record<string, unknown> = {}
-    for (const [key, value] of Object.entries(input)) {
-      if (key === 'file_name' || key === 'content_type' || key === 'content_base64') continue
-      bindPayload[key] = value
-    }
-    bindPayload[spec.bindKey] = id
-    let bindResponse: Response
-    try {
-      bindResponse = await this.fetcher(`${this.apiOrigin}${path}`, {
-        method: 'POST',
-        headers: { authorization: `Bearer ${accessToken}`, 'content-type': 'application/json', accept: 'application/json' },
-        body: JSON.stringify(bindPayload),
-        redirect: 'error',
-      })
-    } catch (error) {
-      await this.discardUploadedFile(id, accessToken)
-      throw error
-    }
-    const bindRaw = await bindResponse.text()
-    if (generation !== this.generation) throw new Error('ERP 登录用户已切换，请重试')
-    if (bindResponse.status === 401) {
-      this.expireSession()
-      throw new Error('ERP 登录已失效，请重新登录')
-    }
-    if (bindRaw.length > 250_000) throw new Error('桌面资料响应过长')
-    if (!bindResponse.ok) {
-      await this.discardUploadedFile(id, accessToken)
-      if (spec.bindKey === 'uploaded_file_id' && bindResponse.status === 422 && bindRaw.includes('uploaded_file_id')) {
-        return undefined
-      }
-    }
-    return { status: bindResponse.status, body: bindRaw }
+    return result
   }
 
   /** Execute an authenticated ERP API request in main, where the ERP JWT stays. */

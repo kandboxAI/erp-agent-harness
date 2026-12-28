@@ -10,7 +10,8 @@ import { registerMaterialLibrary } from '../src/material-library.ts'
 
 async function mountMaterialHost(options?: {
   readBytesImpl?: () => Promise<{ data: Uint8Array; eof: boolean }>
-  onSend?: (row: { requestId: string; path: string; body: string }, bridge: ErpDesktopTools) => void
+  onSend?: (row: { requestId: string; kind: string; path: string; body: string }, bridge: ErpDesktopTools) => void
+  fetcher?: typeof fetch
 }) {
   const root = await mkdtemp(join(tmpdir(), 'dsh-material-timeout-'))
   vi.stubEnv('DSH_HOME', root)
@@ -46,15 +47,15 @@ async function mountMaterialHost(options?: {
     workspaceRoot = root
     constructor(ctx: Context) { super(ctx, 'sandboxPolicy') }
   }
-  const sent: Array<{ requestId: string; path: string; body: string }> = []
-  const waiters: Array<(row: { requestId: string; path: string; body: string }) => void> = []
-  const nextSent = (): Promise<{ requestId: string; path: string; body: string }> => {
+  const sent: Array<{ requestId: string; kind: string; path: string; body: string }> = []
+  const waiters: Array<(row: { requestId: string; kind: string; path: string; body: string }) => void> = []
+  const nextSent = (): Promise<{ requestId: string; kind: string; path: string; body: string }> => {
     const existing = sent.shift()
     if (existing !== undefined) return Promise.resolve(existing)
     return new Promise((resolve) => { waiters.push(resolve) })
   }
   const bridge = new ErpDesktopTools('https://erp.example.com', (message) => {
-    const row = message as { requestId: string; path: string; body: string }
+    const row = message as { requestId: string; kind: string; path: string; body: string }
     const waiter = waiters.shift()
     if (waiter !== undefined) waiter(row)
     else sent.push(row)
@@ -65,7 +66,7 @@ async function mountMaterialHost(options?: {
   await ctx.plugin(SessionQuery)
   await ctx.plugin(WorkspaceFiles)
   await ctx.plugin(SandboxPolicy)
-  registerMaterialLibrary(ctx, bridge)
+  registerMaterialLibrary(ctx, bridge, options?.fetcher)
   await vi.waitFor(() => {
     expect(routes.has('/api/erp/material-library/contribute')).toBe(true)
   })
@@ -177,6 +178,101 @@ it('returns 422 without leaking local file paths when reading a delivery fails',
     expect(JSON.stringify(errorSpy.mock.calls)).not.toContain(secretPath)
   } finally {
     errorSpy.mockRestore()
+    await host.dispose()
+  }
+})
+
+it('streams raw binary uploads and delivery uploads through control-only IPC without base64', async () => {
+  const { createHash } = await import('node:crypto')
+  const baseId = '0190f4c0-0000-7000-8000-000000000001'
+  const docId = '0190f4c0-0000-7000-8000-000000000010'
+  const ipcCalls: Array<{ kind: string; path: string; body: string }> = []
+  const putBodies: Buffer[] = []
+  const fetcher = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+    expect(new Headers(init?.headers).has('authorization')).toBe(false)
+    putBodies.push(Buffer.from(init?.body as Uint8Array))
+    return new Response(null, { status: 200 })
+  })
+  const host = await mountMaterialHost({
+    fetcher: fetcher as unknown as typeof fetch,
+    onSend(row, bridge) {
+      ipcCalls.push({ kind: row.kind, path: row.path, body: row.body })
+      queueMicrotask(() => {
+        if (row.kind === 'material-upload' && row.path === 'ticket') {
+          bridge.accept({
+            type: 'erp-tool-result',
+            requestId: row.requestId,
+            status: 200,
+            body: JSON.stringify({
+              code: 0,
+              data: {
+                id: 'up-1',
+                upload: { method: 'PUT', url: 'https://oss.example.com/object', headers: { 'Content-Type': 'application/pdf' } },
+              },
+            }),
+          })
+          return
+        }
+        bridge.accept({
+          type: 'erp-tool-result',
+          requestId: row.requestId,
+          status: 200,
+          body: JSON.stringify({ code: 0, data: { id: docId, version_status_code: 'review' } }),
+        })
+      })
+    },
+  })
+  try {
+    const route = host.routes.get('/api/erp/material-library/contribute')!
+    expect(route.requestBody).toBe('streaming')
+
+    const bytes = Buffer.from('streamed-pdf-bytes')
+    const meta = Buffer.from(JSON.stringify({
+      base_id: baseId,
+      folder_id: null,
+      file_name: '方案.pdf',
+      content_type: 'application/pdf',
+    })).toString('base64url')
+    const binaryResponse = await route.fetch(new Request('https://dsh.local/api/erp/material-library/contribute', {
+      method: 'POST',
+      headers: { 'content-type': 'application/octet-stream', 'x-erp-material-meta': meta },
+      body: bytes,
+    }))
+    expect(binaryResponse.status).toBe(200)
+    expect(putBodies[0]).toEqual(bytes)
+    expect(ipcCalls.map(c => `${c.kind}:${c.path}`)).toEqual(['material-upload:ticket', 'material-upload:finalize'])
+    expect(ipcCalls.every(c => !c.body.includes('content_base64'))).toBe(true)
+
+    const emptyResponse = await route.fetch(new Request('https://dsh.local/api/erp/material-library/contribute', {
+      method: 'POST',
+      headers: { 'content-type': 'application/octet-stream', 'x-erp-material-meta': meta },
+      body: new Uint8Array(0),
+    }))
+    expect(emptyResponse.status).toBe(422)
+
+    const oversizedResponse = await route.fetch(new Request('https://dsh.local/api/erp/material-library/contribute', {
+      method: 'POST',
+      headers: { 'content-type': 'application/octet-stream', 'x-erp-material-meta': meta },
+      body: new Uint8Array(20 * 1024 * 1024 + 1),
+    }))
+    expect(oversizedResponse.status).toBe(413)
+
+    ipcCalls.length = 0
+    const deliveryResponse = await route.fetch(new Request('https://dsh.local/api/erp/material-library/contribute', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        base_id: baseId,
+        delivery: { sessionId: 'local-session-1' as SessionId, seq: 1, index: 0 },
+      }),
+    }))
+    expect(deliveryResponse.status).toBe(200)
+    const deliveryJson = await deliveryResponse.json() as { data: { local_content_sha256: string } }
+    expect(deliveryJson.data.local_content_sha256).toBe(createHash('sha256').update('pptx-content').digest('hex'))
+    expect(putBodies[1]).toEqual(Buffer.from('pptx-content'))
+    expect(ipcCalls.map(c => `${c.kind}:${c.path}`)).toEqual(['material-upload:ticket', 'material-upload:finalize'])
+    expect(ipcCalls.every(c => !c.body.includes('content_base64'))).toBe(true)
+  } finally {
     await host.dispose()
   }
 })
