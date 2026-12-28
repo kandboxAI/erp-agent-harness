@@ -12,6 +12,7 @@ ERP Agent Harness provides a desktop assistant for AI Native ERP. Sign in with y
 ```sh
 git clone https://github.com/kandboxAI/erp-agent-harness.git
 cd erp-agent-harness
+
 ```
 
 Build and launch the matching checkout from its root.

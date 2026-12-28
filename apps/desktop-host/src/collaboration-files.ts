@@ -17,6 +17,11 @@ type Row = {
   size?: number
   updatedAt?: number
 }
+// 忙碌和无变化时都不返回列表，调用方应保留已有文件。
+type FileSyncResult =
+  | { enabled: boolean; rows: Row[]; busy?: never; unchanged?: never }
+  | { enabled: true; busy: true; rows?: never; unchanged?: never }
+  | { enabled: true; unchanged: true; rows?: never; busy?: never }
 type SyncOutcome = {
   status: string
   localExists: boolean
@@ -236,7 +241,7 @@ export function createFileSync(
         if (cache) notify(cache, name)
       }
     },
-    async run(m: Member, cwd: string, action: string, signal: AbortSignal, uploadNames?: readonly string[]) {
+    async run(m: Member, cwd: string, action: string, signal: AbortSignal, uploadNames?: readonly string[]): Promise<FileSyncResult> {
       const id = key(m)
       if (action === 'pause') {
         dispose(id)
@@ -274,7 +279,7 @@ export function createFileSync(
         if (result.code !== 0) throw new Error('同步请求失败')
         return result.data
       }
-      const task = (async () => {
+      const task = (async (): Promise<FileSyncResult> => {
         try {
           const prior = snapshots.get(id)
           if (prior && prior.cwd !== cwd) dispose(id)
