@@ -114,3 +114,5 @@ The tool schema prefix remains stable across calls with unchanged configuration.
 The browser-to-Host binding is Session-specific and kept only in process memory. Keep credentials out of Session events, model-visible text, tool arguments, and persisted configuration.
 
 </details>
+
+With local file tools enabled, `erp_upload_file` resolves one authorized POST before opening local files. Supply `path`, `file_path` and optional `body`, or use `files` with per-file fields. The ERP operation declares formats, sizes, business fields and an optional receipt lookup. The user reviews the destination, local paths and fields. The client checks file hashes again, sends originals in order, and returns per-file status and approved receipt fields. Check unconfirmed writes in ERP before retrying. Knowledge contribution and publication use their own tools.

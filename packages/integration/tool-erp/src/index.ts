@@ -39,7 +39,7 @@ export interface Config {
   skillSources: SkillSourceConfig[]
   /** Maximum delay before a tenant skill catalog is refreshed after an ERP-side activation change. */
   skillCatalogRefreshMs: number
-  /** Enable associated Markdown file contributions when filesystem, questions and domain storage are mounted. */
+  /** Enable reviewed ERP uploads with filesystem and questions. Knowledge contributions also need domain storage. */
   knowledgeFiles?: boolean
   /** Desktop supplies a dedicated human-controlled knowledge upload panel. */
   knowledgeDeliveryPrompt?: boolean
@@ -864,7 +864,7 @@ function registerTools(ctx: Context, config: Config, desktopBridge?: DesktopErpB
 
   const apiTool = defineTool({
     name: 'erp_api',
-    description: 'Call an ERP business HTTP operation as the logged-in user. Discover operations with erp_discover search then describe. For menu navigation use GET /api/auth/menus directly. The backend filters protected personal data and unknown text; hidden fields do not mean empty or zero. Writes require user confirmation and return status; knowledge document creation also returns document_id, version_id and draft status. Authentication and credential endpoints are isolated. Never pass passwords, access tokens or redacted placeholders. Use erp_query for structured reads.',
+    description: 'Call an ERP business HTTP operation as the logged-in user. Discover operations with erp_discover search then describe. Use erp_upload_file for declared local file imports. Never encode files in tool arguments. For menu navigation use GET /api/auth/menus directly. The backend filters protected personal data and unknown text; hidden fields do not mean empty or zero. Writes require user confirmation and return status; knowledge document creation also returns document_id, version_id and draft status. Authentication and credential endpoints are isolated. Never pass passwords, access tokens or redacted placeholders. Use erp_query for structured reads.',
     parameters: {
       method: { type: 'string', required: true, enum: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] },
       path: { type: 'string', required: true, description: 'ERP path beginning with /, normally /api/....' },

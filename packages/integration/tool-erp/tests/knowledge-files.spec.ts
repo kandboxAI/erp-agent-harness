@@ -57,20 +57,32 @@ async function assembled(
     ctx.loader.builtins['test-present'] = Present
     ctx.loader.builtins['test-knowledge-files'] = { name: 'test-knowledge-files', inject: ['tools'], apply(scope: Context) {
       registerKnowledgeFiles(scope, async (request, _exec, confirmed = false) => {
+        if (request.method === 'GET' && request.path === '/api/harness/upload-policy') {
+          const path = request.query.path
+          const bank = path === '/api/mini/bank-drafts'
+          if (!bank && path !== '/api/mini/project-plan-drafts/' + baseId + '/sources') return { ok: false }
+          return { ok: true, data: {
+            title: 'ERP', path, types: bank ? { xlsx: 'application/xlsx' } : { pdf: 'application/pdf' },
+            with_metadata: !bank, max_bytes: 2097152, max_files: bank ? 1 : 10,
+            body_fields: bank ? ['org_id'] : ['kind_code', 'source_no'],
+            receipt_path: bank ? '/api/mini/bank-drafts/receipt' : null,
+          } }
+        }
         calls.push({ path: request.path, confirmed,
-          ...typeof request.body.content !== 'string' ? {} : { content: request.body.content },
-          ...typeof request.body.content_base64 !== 'string' ? {} : { attachment: request.body.content_base64 },
-          ...options?.uploadAttachment === undefined ? {} : { body: request.body },
+          ...typeof request.body?.content !== 'string' ? {} : { content: request.body.content },
+          ...typeof request.body?.content_base64 !== 'string' ? {} : { attachment: request.body.content_base64 },
+          ...options?.uploadAttachment === undefined || request.body === undefined ? {} : { body: request.body },
         })
+        if (request.path === '/api/mini/bank-drafts/receipt') return { ok: true, data: { id: baseId, revision: 1, count: 75, private: 'secret-marker' } }
         if (request.path === '/api/knowledge/base-options') return { ok: true, data: { bases: [
           { knowledge_base_id: baseId, knowledge_base_name: '项目管理知识库' },
           { knowledge_base_id: inspectionBaseId, knowledge_base_name: '迎检知识库' },
         ], has_more: false, next_offset: null } }
         if (request.path.endsWith('/documents/manual') || request.path.endsWith('/documents/upload')) {
-          if (options?.rejectUploadedFileId === true && 'uploaded_file_id' in request.body) {
+          if (options?.rejectUploadedFileId === true && request.body !== undefined && 'uploaded_file_id' in request.body) {
             return { ok: false, status: 422, data: null }
           }
-          if (uncertain === true || uncertain === request.body.content) throw new Error('network result unknown')
+          if (uncertain === true || uncertain === request.body?.content) throw new Error('network result unknown')
           activeBaseId = request.path.split('/')[4]!
           reviewed = false
           return { ok: true, data: { document_id: documentId, version_id: versionId, status_code: 'draft' } }
@@ -416,4 +428,57 @@ it('uses direct upload attachment binding with sha256, discards on failure, and 
   expect(failedRes.isError, JSON.stringify(failedRes)).toBe(false)
   expect(JSON.parse((failedRes.content[0] as { text: string }).text)).toMatchObject({ results: [{ state: 'save_unconfirmed' }] })
   expect(discarded).toBe(2)
+})
+
+it('stages project originals privately only after confirmation and keeps bytes out of tool results', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-project-files-')); roots.push(root)
+  const path = join(root, 'plan.pdf')
+  await writeFile(path, '%PDF-1.7\n')
+  let choice = '跳过'
+  const test = await assembled(root, () => choice)
+  const args = { path: '/api/mini/project-plan-drafts/' + baseId + '/sources',
+    files: [{ file_path: path, body: { source_no: 'F1', kind_code: 'requirement' } }] }
+  await test.run('erp_upload_file', args)
+  expect(test.calls).toHaveLength(0)
+  choice = '确认上传'
+  const result = await test.run('erp_upload_file', args)
+  expect(result.isError, JSON.stringify(result)).toBe(false)
+  expect(test.calls).toMatchObject([{ path: '/api/mini/project-plan-drafts/' + baseId + '/sources',
+    confirmed: true, attachment: Buffer.from('%PDF-1.7\n').toString('base64') }])
+  expect(JSON.stringify(result)).not.toContain(Buffer.from('%PDF-1.7\n').toString('base64'))
+})
+
+it('submits one confirmed bank file privately and only returns the draft receipt', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-bank-')); roots.push(root)
+  const path = join(root, 'statement.xlsx')
+  await writeFile(path, 'original bank bytes')
+  let choice = '取消'
+  const test = await assembled(root, () => choice)
+  const args = { path: '/api/mini/bank-drafts', file_path: path, body: { org_id: baseId } }
+  await test.run('erp_upload_file', args)
+  expect(test.calls).toHaveLength(0)
+  choice = '确认上传'
+  const result = await test.run('erp_upload_file', args)
+  expect(result.isError, JSON.stringify(result)).toBe(false)
+  const attachment = Buffer.from('original bank bytes').toString('base64')
+  expect(test.calls).toMatchObject([{ path: '/api/mini/bank-drafts', confirmed: true, attachment },
+    { path: '/api/mini/bank-drafts/receipt', confirmed: false }])
+  expect(JSON.stringify(result)).toContain(baseId)
+  expect(JSON.stringify(result)).not.toContain('secret-marker')
+  expect(JSON.stringify(result)).not.toContain(attachment)
+})
+
+it('rejects undeclared paths, extensions and injected fields before asking or posting', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-deny-')); roots.push(root)
+  const file = join(root, 'source.xlsx')
+  await writeFile(file, 'private')
+  const test = await assembled(root, () => '确认上传')
+  const args = { path: '/api/mini/bank-drafts', file_path: file }
+  for (const overrides of [{ path: '/api/mini/cash-entries' }, { path: 'https://invalid.test/api/upload' },
+    { body: { content_base64: 'AAAA' } }, { file_path: test.file }, { body: { confirmed: 1 } }]) {
+    const result = await test.run('erp_upload_file', { ...args, ...overrides })
+    expect(result.isError).toBe(true)
+  }
+  expect(test.calls).toHaveLength(0)
+  expect(test.questions).toHaveLength(0)
 })

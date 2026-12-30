@@ -9,10 +9,10 @@ import type {} from '@deepseek-ai/dsh-fs'
 import type {} from '@deepseek-ai/dsh-user-questions'
 import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain'
 import { defineTool, type ToolRunContext } from '@deepseek-ai/dsh-tools'
+import { registerFileUpload, type FileApi as Api } from './file-upload.ts'
 
 type Execution = Pick<ToolRunContext, 'agent' | 'callId' | 'signal'>
 type BindingId = Branded<'ErpKnowledgeFileBindingId'>
-type Api = (request: { method: 'POST' | 'PUT'; path: string; body: Record<string, string | number> }, exec: Execution, confirmed?: boolean) => Promise<unknown>
 
 /** Local binary attachment selected by a human for shared knowledge submission. */
 export interface KnowledgeAttachmentUpload {
@@ -67,7 +67,7 @@ function status(value: unknown): { editToken: string | null; versionId: string; 
 }
 
 /**
- * Register durable file associations, sequential delivery upload decisions, and checks after associated file edits.
+ * Register declared ERP uploads and optional durable knowledge associations. Only knowledge workflows use domain storage.
  * Skipping any delivery decision ends the upload offer without writing to ERP.
  * @param ctx - Integration plugin scope; filesystem, questions and domain storage activate the file feature together.
  * @param api - Session-bound ERP executor; `confirmed` is supplied only after the human reviewed the frozen file payload.
@@ -81,6 +81,7 @@ export function registerKnowledgeFiles(
   offerAfterDelivery = true,
   uploadAttachment?: UploadAttachment,
 ): void {
+  ctx.inject(['fs', 'userQuestions'], (scope) => { registerFileUpload(scope, api) })
   ctx.inject(['fs', 'userQuestions', 'storageDomain'], async (scope) => {
     const domain = await scope.storageDomain.open(bindingSpec)
     scope.effect(() => () => domain.close(), 'erp-knowledge-files: storage')
@@ -364,6 +365,7 @@ export function registerKnowledgeFiles(
       return { ...await saveCandidates(candidates, exec, action[0] === '提交'),
         knowledge_base_id: base.knowledge_base_id, knowledge_base_name: base.knowledge_base_name, skipped }
     }
+
     scope.effect(() => scope.tools.register(defineTool({
       name: 'erp_knowledge_bind_file',
       description: 'Associate one explicitly selected local Markdown, Word, PDF, Excel or PowerPoint file with an ERP knowledge document or a new-document destination. Ask the user whether this file is a source revision or a separate deliverable before binding. Associations persist on this Host and are scoped to the current Session. Do not reconstruct a whole source from redacted search excerpts. Use the exact IDs returned by ERP tools. Attachments can only be associated as new documents. Binding does not submit or publish the file.',
